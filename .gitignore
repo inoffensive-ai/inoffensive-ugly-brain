@@ -1,2 +1,4 @@
 /target/
 *.tmp.*
+*.local.*
+scripts/.git/

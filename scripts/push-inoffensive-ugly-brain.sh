@@ -34,13 +34,13 @@ if [ -f "$BLOCKLIST_FILE" ]; then
   fi
 fi
 
-if grep -rnE --exclude-dir=target "$AUDIT_REGEX" .; then
+if grep -rnE --exclude-dir=target --exclude-dir=.git "$AUDIT_REGEX" .; then
   echo "AUDIT_FAILED: sensitive token or local path detected." >&2
   exit 1
 fi
 echo "CLEAN_AUDIT"
 
-tar --exclude='target' -cf "$EXPORT_TAR" .
+tar --exclude='target' --exclude='.git' -cf "$EXPORT_TAR" .
 
 cat > "$ASKPASS_SH" <<EOF
 #!/bin/sh

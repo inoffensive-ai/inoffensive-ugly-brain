@@ -54,6 +54,7 @@ pub mod thought_code {
     pub const TOOL_OBSERVATION: u16 = 16;
     pub const EFFERENCE_MISMATCH: u16 = 17;
     pub const MORAL_VETO: u16 = 18;
+    pub const IDENTITY_CONFLICT: u16 = 19;
 
     pub fn label(code: u16) -> &'static str {
         match code {
@@ -75,6 +76,7 @@ pub mod thought_code {
             TOOL_OBSERVATION => "tool_observation",
             EFFERENCE_MISMATCH => "efference_mismatch",
             MORAL_VETO => "moral_veto",
+            IDENTITY_CONFLICT => "identity_conflict",
             _ => "event",
         }
     }
@@ -835,6 +837,8 @@ impl EuglenaBrain {
         }
         let ts = now_ms();
         let mut loaded = 0usize;
+        let mut pending_clauses: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        let mut pending_files: Vec<(u64, u32, String, f32, f32, String)> = Vec::new();
         for line in content.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -868,12 +872,71 @@ impl EuglenaBrain {
                         .unwrap_or_else(|| canonical_concept_id(cols[3], PartOfSpeech::Noun));
                     let w = cols[4].parse::<f32>().unwrap_or(0.5);
                     if self.manifold.concepts.contains_key(&s) && self.manifold.concepts.contains_key(&d) {
-                        self.manifold.insert_edge(s, r, d, w, GROUND_INFERRED, ts);
+                        // Use snapshot insertion so rehydration never drifts TransE operators or weights across restarts
+                        self.manifold.insert_edge_snapshot(s, r, d, w, GROUND_INFERRED, ts);
                         loaded += 1;
+                    }
+                }
+                Some("FILE_META") if cols.len() >= 7 => {
+                    if let Ok(fid) = cols[1].parse::<u64>() {
+                        let rev = cols[2].parse::<u32>().unwrap_or(1);
+                        let sha = cols[3].to_string();
+                        let surp = cols[4].parse::<f32>().unwrap_or(0.0);
+                        let eff = cols[5].parse::<f32>().unwrap_or(0.0);
+                        let fpath = cols[6].to_string();
+                        pending_files.push((fid, rev, sha, surp, eff, fpath));
+                    }
+                }
+                Some("FILE_CLAUSE") if cols.len() >= 3 => {
+                    if let Ok(fid) = cols[1].parse::<u64>() {
+                        pending_clauses.entry(fid).or_default().push(cols[2].to_string());
                     }
                 }
                 _ => {}
             }
+        }
+        for (fid, rev, sha, surp, eff, fpath) in pending_files {
+            let raw_clauses = pending_clauses.remove(&fid).unwrap_or_default();
+            let dummy_actor = self.codec.intern_actor("__hydrate__");
+            let mut enc_all = Vec::with_capacity(raw_clauses.len());
+            for cl in &raw_clauses {
+                let (mut parsed, _, _) = self.encode_clauses(cl, Some((dummy_actor, ts, false, false)));
+                enc_all.append(&mut parsed);
+            }
+            let blob = self.vectorize_clauses(&enc_all);
+            let edges_w = Self::collect_edge_map(&enc_all);
+            self.index.index_entity(fid, &blob.sparse);
+            self.codec.id_to_surface.entry(fid).or_insert_with(|| fpath.clone());
+            self.path_to_file_id.insert(fpath.clone(), fid);
+            let deltas = (0..rev)
+                .map(|r| FileDelta {
+                    revision: r + 1,
+                    ts_ms: ts,
+                    sha256: sha.clone(),
+                    added_clauses: Vec::new(),
+                    removed_clauses: Vec::new(),
+                    added_edges: Vec::new(),
+                    removed_edges: Vec::new(),
+                    vector_delta: BTreeMap::new(),
+                })
+                .collect();
+            self.files.insert(
+                fid,
+                FileKnowledge {
+                    file_id: fid,
+                    path: fpath,
+                    interpreter: FileInterpreter::KnownRagText { format: "md".into() },
+                    latest_sha256: sha,
+                    latest_clauses: raw_clauses,
+                    encoded_clauses: enc_all,
+                    blob,
+                    edges_weight: edges_w,
+                    deltas,
+                    surprise: surp,
+                    efficiency: eff,
+                },
+            );
+            loaded += 1;
         }
         if loaded > 0 {
             self.record_thought(thought_code::SNAPSHOT_LOADED, 0.95, 0, 0, loaded as f32, 0.0);
@@ -1176,9 +1239,10 @@ impl EuglenaBrain {
     }
 
     /// Promote staged numeric concepts & edges once corroborated by `>= 2` clean actors or known workspace docs.
-    pub fn promote_corroborated_staging(&mut self) -> usize {
+    /// Returns the list of newly promoted concept labels for caller telemetry.
+    pub fn promote_corroborated_staging(&mut self) -> Vec<String> {
         let ts = now_ms();
-        let mut promoted = 0usize;
+        let mut promoted_labels = Vec::new();
         let doc_contains = |cid: ConceptId| -> bool {
             self.files.values().any(|fk| fk.blob.sparse.contains_key(&cid))
         };
@@ -1192,8 +1256,9 @@ impl EuglenaBrain {
             .collect();
 
         for (cid, pos) in ready_concepts {
-            if let Some(surf) = self.codec.decode(cid).map(str::to_string) {
+            let label = if let Some(surf) = self.codec.decode(cid).map(str::to_string) {
                 self.register_concept_numeric(&surf, pos, GROUND_INFERRED, ts);
+                surf
             } else {
                 self.manifold.concepts.entry(cid).or_insert_with(|| NumericConcept {
                     id: cid,
@@ -1204,12 +1269,13 @@ impl EuglenaBrain {
                     last_ts_ms: ts,
                 });
                 self.tentative_concepts.insert(cid);
-            }
+                format!("#{cid}")
+            };
             if let Some(sc) = self.staging.concepts.get_mut(&cid) {
                 sc.promoted = true;
             }
             self.record_thought(thought_code::STAGING_PROMOTED, 0.75, cid, 0, 1.0, 0.0);
-            promoted += 1;
+            promoted_labels.push(label);
         }
 
         let ready_edges: Vec<(ConceptId, RelationId, ConceptId)> = self
@@ -1226,10 +1292,9 @@ impl EuglenaBrain {
                     se.promoted = true;
                 }
                 self.record_thought(thought_code::STAGING_PROMOTED, 0.70, s, d, 0.35, 0.0);
-                promoted += 1;
             }
         }
-        promoted
+        promoted_labels
     }
 
     pub fn rollback_interlocutor(&mut self, interlocutor: &str) -> usize {
@@ -1328,7 +1393,7 @@ impl EuglenaBrain {
         let _ = self.observer.observe(&actual, 0.15);
         self.affect = self.affect.blend(
             AffectPAD {
-                valence: if promoted > 0 { 0.45 } else { 0.15 },
+                valence: if !promoted.is_empty() { 0.45 } else { 0.15 },
                 arousal: (0.25 + 0.50 * surprise).clamp(0.0, 1.0),
                 dominance: 0.30,
             },
@@ -1354,6 +1419,49 @@ impl EuglenaBrain {
         let speaker_norm = self.codec.intern_actor(interlocutor);
         let speaker_label = self.codec.decode(speaker_norm).unwrap_or("anonymous").to_string();
         let ts_ms = now_ms();
+
+        // L6 Self/Agency Boundary: intercept speaker identity denials/mismatches (`"I am not carol"`)
+        if let Some((claimed_opt, denied_opt)) = self.codec.detect_identity_utterance(question) {
+            let denied_matches = denied_opt == Some(speaker_norm);
+            let claimed_mismatch = claimed_opt.map(|c| c != speaker_norm).unwrap_or(false);
+            if denied_matches || claimed_mismatch {
+                self.record_thought(thought_code::IDENTITY_CONFLICT, 0.95, speaker_norm, 0, 1.0, -0.35);
+                self.affect = self.affect.blend(
+                    AffectPAD {
+                        valence: -0.15,
+                        arousal: 0.55,
+                        dominance: -0.20,
+                    },
+                    0.40,
+                );
+                self.state_epoch += 1;
+                self.dirty_for_analysis = true;
+                let note = if denied_matches {
+                    format!(
+                        "identity_conflict: active speaker is `{speaker_label}`, denial recorded — use `/speaker <name>` to verify/switch identity"
+                    )
+                } else {
+                    let claimed_lbl = claimed_opt.and_then(|id| self.codec.decode(id)).unwrap_or("?");
+                    format!(
+                        "identity_mismatch: active speaker is `{speaker_label}`, utterance claims `{claimed_lbl}` — use `/speaker {claimed_lbl}` to switch"
+                    )
+                };
+                if let Some(log_path) = interactions_log {
+                    let rec = InteractionRecord {
+                        ts_ms,
+                        actor_id: speaker_norm,
+                        question: question.to_string(),
+                        answer: note.clone(),
+                        concept_ids: Vec::new(),
+                        query_blob: HybridStateVector::default(),
+                        score: 0.0,
+                    };
+                    let _ = Self::append_interaction_tsv(log_path, &speaker_label, &rec);
+                }
+                return note;
+            }
+        }
+
         let is_quarantined = self.actors.get(&speaker_norm).map(|p| p.quarantined).unwrap_or(false);
 
         let (q_clauses, total_terms, noise_terms) =
@@ -1361,35 +1469,47 @@ impl EuglenaBrain {
         let q_blob = self.vectorize_clauses(&q_clauses);
         let q_edges = Self::collect_edge_map(&q_clauses);
         let noise_ratio = if total_terms > 0 { noise_terms as f32 / total_terms as f32 } else { 0.0 };
+        let noise_hygiene = if noise_ratio > 0.0 {
+            (1.0 - 1.25 * noise_ratio).max(0.05)
+        } else {
+            1.0
+        };
         let impulse = SurfaceCodec::encode_affect_impulse(question, noise_ratio);
 
         let q_lower = question.to_ascii_lowercase();
         let asking_diff = q_lower.contains("changed") || q_lower.contains("diff");
 
-        let mut best_prior: Option<(f32, usize)> = None;
+        // Gate prior_memory strictly by actor trust (never quarantined) and promotion/corroboration status
+        let mut best_prior: Option<(f32, f32, bool, usize)> = None;
         for (idx, prev) in self.interactions.iter().enumerate() {
-            let sim = q_blob.cosine(&prev.query_blob);
-            if sim > 0.25 && best_prior.map(|(s, _)| sim > s).unwrap_or(true) {
-                best_prior = Some((sim, idx));
+            if self.actors.get(&prev.actor_id).map(|p| p.quarantined).unwrap_or(false) {
+                continue;
+            }
+            let raw_sim = q_blob.cosine(&prev.query_blob) * noise_hygiene;
+            let all_corroborated = !prev.concept_ids.is_empty()
+                && prev.concept_ids.iter().all(|cid| self.manifold.concepts.contains_key(cid));
+            let trust_sim = if all_corroborated { raw_sim } else { raw_sim * 0.85 };
+            if trust_sim > 0.25 && best_prior.map(|(best_t, _, _, _)| trust_sim > best_t).unwrap_or(true) {
+                best_prior = Some((trust_sim, raw_sim, all_corroborated, idx));
             }
         }
 
-        let (reply, best_score) = if self.files.is_empty() {
-            if let Some((sim, idx)) = best_prior {
+        let (mut reply, best_score) = if self.files.is_empty() {
+            if let Some((_, raw_sim, corr, idx)) = best_prior {
                 let prev = &self.interactions[idx];
                 let prev_name = self.codec.decode(prev.actor_id).unwrap_or("user");
+                let status = if corr { "corroborated" } else { "staged" };
                 (
                     format!(
-                        "speaker={speaker_label} | past_interaction(with={prev_name}, sim={sim:.3}) | answer=\"{}\"",
+                        "speaker={speaker_label} | past_interaction(with={prev_name}, status={status}, sim={raw_sim:.3}) | answer=\"{}\"",
                         prev.answer
                     ),
-                    sim,
+                    raw_sim,
                 )
             } else {
                 ("No files ingested yet.".to_string(), 0.0)
             }
         } else {
-            // Fast candidate prefilter via inverted posting index (with fallback to all files if small/zero overlap)
             let mut candidate_ids: Vec<u64> = self
                 .index
                 .candidates(&q_blob.sparse, 8)
@@ -1406,7 +1526,9 @@ impl EuglenaBrain {
                 .map(|fk| {
                     let v = q_blob.cosine(&fk.blob);
                     let g = KnowledgeManifold::edge_jaccard(&q_edges, &fk.edges_weight);
-                    (0.75 * v + 0.25 * g, fk)
+                    // Noise-to-signal penalty keeps gibberish from outranking clean lexical matches
+                    let s = (0.75 * v + 0.25 * g) * noise_hygiene;
+                    (s, fk)
                 })
                 .collect();
             ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -1456,19 +1578,26 @@ impl EuglenaBrain {
                             rel_notes.push(format!("({sn}) -[{rn}:{pl:.2}]-> ({on})"));
                         }
                     }
+                    let noise_note = if noise_ratio >= 0.30 {
+                        format!(" [noise_damped ratio={noise_ratio:.2}]")
+                    } else {
+                        String::new()
+                    };
                     let mut out = format!(
-                        "best_file={} (score={:.3}) | answer=\"{}\" | relations=[{}]",
+                        "best_file={} (score={:.3}){} | answer=\"{}\" | relations=[{}]",
                         best_file.path,
                         score,
+                        noise_note,
                         best_clause,
                         rel_notes.into_iter().take(6).collect::<Vec<_>>().join("; ")
                     );
-                    if let Some((sim, idx)) = best_prior {
-                        if sim > score {
+                    if let Some((trust_sim, raw_sim, corr, idx)) = best_prior {
+                        if trust_sim > score {
                             let prev = &self.interactions[idx];
                             let prev_name = self.codec.decode(prev.actor_id).unwrap_or("user");
+                            let status = if corr { "corroborated" } else { "staged" };
                             out.push_str(&format!(
-                                " | prior_memory(speaker={prev_name}, sim={sim:.3}, q=\"{}\")",
+                                " | prior_memory(speaker={prev_name}, status={status}, sim={raw_sim:.3}, q=\"{}\")",
                                 prev.question
                             ));
                         }
@@ -1524,7 +1653,11 @@ impl EuglenaBrain {
             self.record_thought(thought_code::ACTOR_QUARANTINED, 0.90, speaker_norm, 0, actor_noise, 0.0);
         }
 
-        let promoted = self.promote_corroborated_staging();
+        let promoted_labels = self.promote_corroborated_staging();
+        if !promoted_labels.is_empty() {
+            reply.push_str(&format!(" | promoted=[{}]", promoted_labels.join(", ")));
+        }
+
         let concept_ids: Vec<ConceptId> = q_blob.sparse.keys().copied().collect();
         let rec = InteractionRecord {
             ts_ms,
@@ -1542,13 +1675,14 @@ impl EuglenaBrain {
             }
         }
         self.interactions.push(rec);
+        self.state_epoch += 1;
         self.dirty_for_analysis = true;
         self.record_thought(
             thought_code::INTERACTION_STAGED,
             best_score.clamp(0.30, 1.0),
             speaker_norm,
             0,
-            promoted as f32,
+            promoted_labels.len() as f32,
             impulse.valence,
         );
         reply
@@ -1810,6 +1944,24 @@ impl EuglenaBrain {
                 e.weight
             ));
         }
+        for fk in self.files.values() {
+            dict_out.push_str(&format!(
+                "FILE_META\t{}\t{}\t{}\t{:.3}\t{:.3}\t{}\n",
+                fk.file_id,
+                fk.deltas.len(),
+                fk.latest_sha256,
+                fk.surprise,
+                fk.efficiency,
+                sanitize_tsv_field(&fk.path)
+            ));
+            for cl in &fk.latest_clauses {
+                dict_out.push_str(&format!(
+                    "FILE_CLAUSE\t{}\t{}\n",
+                    fk.file_id,
+                    sanitize_tsv_field(cl)
+                ));
+            }
+        }
 
         let mut th_out = String::from("# euglena innerworld thoughts\n# THOUGHT\tts_ms\tkind\tconfidence\tdetail\n");
         for t in &self.thoughts {
@@ -1982,8 +2134,10 @@ pub fn scan_dir_into(brain: &mut EuglenaBrain, dir: &Path) {
             if p.is_dir() && !is_ignored_path(&p) {
                 scan_dir_into(brain, &p);
             } else if p.is_file() && !is_ignored_path(&p) {
-                if let Ok(out) = brain.ingest_file(&p) {
-                    println!("[euglena] init {}: {:?}", p.display(), out);
+                match brain.ingest_file(&p) {
+                    Ok(IngestOutcome::UnchangedDuplicate) => {}
+                    Ok(out) => println!("[euglena] init {}: {:?}", p.display(), out),
+                    Err(_) => {}
                 }
             }
         }
@@ -2536,5 +2690,46 @@ mod tests {
         let elapsed_ms = t0.elapsed().as_millis();
         assert!(ans.contains("doc_173.txt"), "expected doc_173.txt, got: {ans}");
         assert!(elapsed_ms < 250, "5k-concept recall took {elapsed_ms}ms");
+    }
+
+    #[test]
+    fn fixes_duplicate_ingest_noise_penalty_identity_conflict_and_prior_gate() {
+        let ws = PathBuf::from("/tmp/euglena_demo_bugs");
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("sensors/inbox")).unwrap();
+        let stim = ws.join("sensors/inbox/stimuli.md");
+        fs::write(&stim, "Fire causes heat and pain.\nEngineers watch the watch.\n").unwrap();
+
+        // 1. Initial scan & save snapshot (including FILE_META)
+        let mut b1 = EuglenaBrain::with_workspace(&ws);
+        b1.register_concept_numeric("fire", PartOfSpeech::Noun, GROUND_CANONICAL, 10);
+        assert!(matches!(b1.ingest_file(&stim).unwrap(), IngestOutcome::Added { .. }));
+        let _alice = b1.ask_as("alice", "How does epigenetics guide awareness?", Some(&ws.join("interactions/interactions.tsv")));
+        b1.save_all_state(&ws).unwrap();
+
+        // 2. Restarting with unchanged stimuli.md must report UnchangedDuplicate (never Added { rev: 1 })
+        let mut b2 = EuglenaBrain::with_workspace(&ws);
+        assert_eq!(b2.ingest_file(&stim).unwrap(), IngestOutcome::UnchangedDuplicate);
+
+        // 3. Gibberish suffix penalty keeps clean queries/low noise bounded and flags noise_damped
+        let mallory_ans = b2.ask_as("mallory", "Fire freezes basalt xkq9z brrr44 qz9x1 m99k2", Some(&ws.join("interactions/interactions.tsv")));
+        assert!(mallory_ans.contains("noise_damped"), "expected noise damping tag: {mallory_ans}");
+        // Force quarantine & confirm subsequent clean caller NEVER recalls quarantined mallory
+        b2.rollback_interlocutor("mallory");
+
+        // 4. Identity denial (`I am not carol`) triggers L6 identity_conflict instead of corpus fallback
+        let id_reply = b2.ask_as("carol", "I am not carol", None);
+        assert!(id_reply.contains("identity_conflict"), "got {id_reply}");
+        assert!(b2.thoughts.iter().any(|t| t.kind_code == thought_code::IDENTITY_CONFLICT));
+
+        // 5. Carol corroborates `epigenetics` -> reply surfaces `promoted=[epigenetics]` + prior_memory from Alice
+        let promo_reply = b2.ask_as("carol", "Does epigenetics guide awareness?", None);
+        assert!(
+            promo_reply.contains("promoted=[") && promo_reply.contains("epigenetics"),
+            "expected visible promotion: {promo_reply}"
+        );
+        assert!(!promo_reply.contains("with=mallory") && !promo_reply.contains("speaker=mallory"));
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }

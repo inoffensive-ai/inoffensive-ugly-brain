@@ -173,6 +173,36 @@ impl SurfaceCodec {
             "interest"
         }
     }
+
+    /// Parse explicit speaker-identity assertions or denials (`"I am not carol"`, `"My name is alice"`)
+    /// into numeric `ActorId` claims so L6 agency handling intercepts them instead of corpus lookup.
+    pub fn detect_identity_utterance(&mut self, text: &str) -> Option<(Option<ActorId>, Option<ActorId>)> {
+        let lower = normalize_surface(text);
+        let stripped = lower.trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'));
+        if let Some(rest) = stripped
+            .strip_prefix("i am not ")
+            .or_else(|| stripped.strip_prefix("im not "))
+            .or_else(|| stripped.strip_prefix("i'm not "))
+        {
+            let tok = rest.split_whitespace().next().unwrap_or("");
+            if !tok.is_empty() {
+                let denied = self.intern_actor(tok);
+                return Some((None, Some(denied)));
+            }
+        }
+        if let Some(rest) = stripped
+            .strip_prefix("my name is ")
+            .or_else(|| stripped.strip_prefix("i am "))
+            .or_else(|| stripped.strip_prefix("i'm "))
+        {
+            let words: Vec<&str> = rest.split_whitespace().collect();
+            if words.len() == 1 && !words[0].is_empty() {
+                let claimed = self.intern_actor(words[0]);
+                return Some((Some(claimed), None));
+            }
+        }
+        None
+    }
 }
 
 pub fn noise_probability(w: &str) -> f32 {

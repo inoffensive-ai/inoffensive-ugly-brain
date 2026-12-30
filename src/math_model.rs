@@ -433,6 +433,34 @@ impl KnowledgeManifold {
         }
     }
 
+    /// Rehydrate a snapshot edge deterministically without re-accumulating reinforcement or TransE shift.
+    pub fn insert_edge_snapshot(
+        &mut self,
+        src: ConceptId,
+        rel: RelationId,
+        dst: ConceptId,
+        weight: f32,
+        grounding: f32,
+        ts_ms: u128,
+    ) {
+        self.edges.entry((src, rel, dst)).or_insert(EdgeEntry {
+            weight,
+            grounding,
+            reinforcement: 1,
+            last_ts_ms: ts_ms,
+        });
+        if let (Some(vs), Some(vd)) = (
+            self.concepts.get(&src).map(|c| c.vec),
+            self.concepts.get(&dst).map(|c| c.vec),
+        ) {
+            let mut op = Vec64::from_seed(rel, 1.0);
+            op.add_scaled(&vd, 0.25 * weight);
+            op.add_scaled(&vs, -0.25 * weight);
+            op.normalize();
+            self.rel_operators.entry(rel).or_insert(op);
+        }
+    }
+
     /// TransE plausibility $\cos(\mathbf{v}_s + \mathbf{m}_r, \mathbf{v}_o) \in [-1, 1]$.
     pub fn transe_plausibility(&self, src: ConceptId, rel: RelationId, dst: ConceptId) -> f32 {
         let vs = self
