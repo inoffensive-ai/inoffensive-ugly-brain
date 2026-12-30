@@ -61,6 +61,18 @@ impl PartOfSpeech {
     pub fn is_entity_like(self) -> bool {
         matches!(self, Self::Noun | Self::Pronoun | Self::Unknown)
     }
+
+    /// Canonical homonym bucket so `watch (Verb)` vs `watch (Noun)` occupy distinct IDs
+    /// without fragmenting inflections inside the same syntactic class.
+    pub fn pos_group(self) -> &'static str {
+        match self {
+            Self::Noun | Self::Pronoun | Self::Unknown => "entity",
+            Self::Verb | Self::Relation => "action",
+            Self::Adjective | Self::Adverb => "mod",
+            Self::Preposition | Self::Conjunction => "conn",
+            Self::Prefix | Self::Suffix => "morph",
+        }
+    }
 }
 
 /// Deterministic FNV-1a 64-bit canonical hash for arbitrary normalized surface symbols.
@@ -88,6 +100,13 @@ pub fn normalize_surface(s: &str) -> String {
 pub fn canonical_id(domain: &[u8], surface: &str) -> ConceptId {
     let norm = normalize_surface(surface);
     fnv1a_64(domain, norm.as_bytes())
+}
+
+/// Homonym-safe canonical ID keyed by `(namespace="c:", pos_group, normalized_lemma)`.
+pub fn canonical_concept_id(surface: &str, pos: PartOfSpeech) -> ConceptId {
+    let norm = normalize_surface(surface);
+    let key = format!("{}:{}", pos.pos_group(), norm);
+    fnv1a_64(b"c:", key.as_bytes())
 }
 
 #[derive(Debug, Clone)]
@@ -216,13 +235,13 @@ impl AdnRules {
         pos: PartOfSpeech,
         tags: Vec<String>,
     ) {
-        let l_id = canonical_id(b"c:", left);
-        let r_id = canonical_id(b"c:", right);
+        let l_id = canonical_id(b"m:", left);
+        let r_id = canonical_id(b"m:", right);
         let comb_norm = normalize_surface(combined);
         self.compose_valid.insert(
             (l_id, r_id),
             CompositionSpec {
-                combined_id: canonical_id(b"c:", &comb_norm),
+                combined_id: canonical_concept_id(&comb_norm, pos),
                 combined: comb_norm,
                 pos,
                 tags,
@@ -231,8 +250,8 @@ impl AdnRules {
     }
 
     pub fn insert_blocked(&mut self, left: &str, right: &str, reason: &str) {
-        let l_id = canonical_id(b"c:", left);
-        let r_id = canonical_id(b"c:", right);
+        let l_id = canonical_id(b"m:", left);
+        let r_id = canonical_id(b"m:", right);
         let reason_id = canonical_id(b"b:", reason);
         self.compose_blocked.insert((l_id, r_id), reason_id);
     }

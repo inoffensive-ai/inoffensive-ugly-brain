@@ -518,3 +518,59 @@ impl InvertedConceptIndex {
         ranked
     }
 }
+
+/// Recorded sensorimotor efference copy (`action_id`, predicted state, observed outcome, prediction error).
+#[derive(Debug, Clone, Copy)]
+pub struct ActionEfferenceRecord {
+    pub action_id: u64,
+    pub target_id: u64,
+    pub predicted_vec: Vec64,
+    pub actual_vec: Vec64,
+    pub error_l2: f32,
+    pub surprise: f32,
+    pub allowed: bool,
+    pub ts_ms: u128,
+}
+
+/// Closed-loop agency & reality-boundary tracker measuring self-initiated expectation vs actual tool/world response.
+#[derive(Debug, Clone, Default)]
+pub struct SelfAgencyModel {
+    pub history: Vec<ActionEfferenceRecord>,
+    pub avg_efference_error: f32,
+    pub vetoed_actions: usize,
+}
+
+impl SelfAgencyModel {
+    pub fn record_efference(
+        &mut self,
+        action_id: u64,
+        target_id: u64,
+        predicted: Vec64,
+        actual: Vec64,
+        allowed: bool,
+        ts_ms: u128,
+    ) -> (f32, f32) {
+        let error_l2 = if allowed { actual.distance_l2(&predicted) } else { 0.0 };
+        let surprise = if allowed { (1.0 - actual.cosine(&predicted)).clamp(0.0, 2.0) } else { 1.0 };
+        if !allowed {
+            self.vetoed_actions += 1;
+        } else {
+            self.avg_efference_error = 0.75 * self.avg_efference_error + 0.25 * error_l2;
+        }
+        self.history.push(ActionEfferenceRecord {
+            action_id,
+            target_id,
+            predicted_vec: predicted,
+            actual_vec: actual,
+            error_l2,
+            surprise,
+            allowed,
+            ts_ms,
+        });
+        if self.history.len() > 512 {
+            let drain = self.history.len() - 512;
+            self.history.drain(..drain);
+        }
+        (error_l2, surprise)
+    }
+}

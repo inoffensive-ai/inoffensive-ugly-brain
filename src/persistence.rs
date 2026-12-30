@@ -58,6 +58,32 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Optional zero-crate `/usr/bin/sqlite3` WAL database exporter for analytics/archival queries.
+pub fn export_tsv_to_sqlite(db_path: &Path, sql_script: &str) -> Result<(), String> {
+    if let Some(parent) = db_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+        }
+    }
+    let mut cmd = std::process::Command::new("sqlite3");
+    cmd.arg(db_path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("spawn sqlite3: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(sql_script.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!(
+            "sqlite3 failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
 /// Append one line durably using `sync_data()`. Prepends `header` when file does not exist or is empty.
 pub fn append_line_sync(path: &Path, header: Option<&str>, line: &str) -> Result<(), String> {
     if let Some(p) = path.parent() {

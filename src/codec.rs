@@ -1,7 +1,7 @@
 //! Outer surface codec ($\Phi: \Sigma^* \leftrightarrow \mathbb{Z}_{>0}$): translates between human words /
 //! text clauses and the pure mathematical concept/relation/affect IDs used inside the cognitive core.
 
-use crate::adn::{canonical_id, normalize_surface, PartOfSpeech};
+use crate::adn::{canonical_concept_id, canonical_id, normalize_surface, PartOfSpeech};
 use crate::math_model::{ActorId, AffectPAD, ConceptId, PosSimplex, RelationId, SensoryVector};
 use std::collections::{BTreeMap, HashMap};
 
@@ -30,6 +30,7 @@ const STOPWORDS: &[&str] = &["the", "a", "an", "this", "that", "these", "those",
 #[derive(Debug, Clone, Default)]
 pub struct SurfaceCodec {
     pub id_to_surface: BTreeMap<u64, String>,
+    pub surface_candidates: HashMap<String, Vec<(ConceptId, PartOfSpeech)>>,
     pub multiword_phrases: HashMap<String, (ConceptId, PartOfSpeech)>,
     pub max_phrase_words: usize,
 }
@@ -38,6 +39,7 @@ impl SurfaceCodec {
     pub fn new() -> Self {
         Self {
             id_to_surface: BTreeMap::new(),
+            surface_candidates: HashMap::new(),
             multiword_phrases: HashMap::new(),
             max_phrase_words: 1,
         }
@@ -45,14 +47,39 @@ impl SurfaceCodec {
 
     pub fn intern_concept(&mut self, phrase: &str, pos: PartOfSpeech) -> ConceptId {
         let norm = normalize_surface(phrase);
-        let id = canonical_id(b"c:", &norm);
+        let id = canonical_concept_id(&norm, pos);
         self.id_to_surface.entry(id).or_insert_with(|| norm.clone());
+        let list = self.surface_candidates.entry(norm.clone()).or_default();
+        if !list.iter().any(|&(existing_id, _)| existing_id == id) {
+            list.push((id, pos));
+        }
         let wc = norm.split_whitespace().count();
         if wc >= 2 {
             self.multiword_phrases.insert(norm, (id, pos));
             self.max_phrase_words = self.max_phrase_words.max(wc);
         }
         id
+    }
+
+    /// Resolve a surface token contextually across registered homonyms (e.g., `watch` Verb vs Noun).
+    pub fn resolve_candidate(&self, surface: &str, seen_verb: bool, seen_subject: bool) -> Option<(ConceptId, PartOfSpeech)> {
+        let norm = normalize_surface(surface);
+        let cands = self.surface_candidates.get(&norm)?;
+        if cands.len() == 1 {
+            return Some(cands[0]);
+        }
+        // Prefer Verb/Relation when a subject has appeared and no verb yet; prefer Entity once a verb already appeared
+        if !seen_verb && seen_subject {
+            if let Some(&v) = cands.iter().find(|&&(_, p)| matches!(p, PartOfSpeech::Verb | PartOfSpeech::Relation)) {
+                return Some(v);
+            }
+        }
+        if seen_verb {
+            if let Some(&n) = cands.iter().find(|&&(_, p)| p.is_entity_like()) {
+                return Some(n);
+            }
+        }
+        cands.first().copied()
     }
 
     pub fn intern_actor(&mut self, raw: &str) -> ActorId {

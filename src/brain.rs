@@ -4,16 +4,18 @@
 //! - Outer language <-> ID codec (`codec`), DNA morpheme algebra (`adn`), quarantined `staging`,
 //!   crash-safe atomic persistence (`persistence`), `inotify` sensors (`sensor`), and workspace tools (`tools`).
 
-use crate::adn::{canonical_id, normalize_surface, AdnRules, PartOfSpeech};
+use crate::adn::{canonical_concept_id, canonical_id, normalize_surface, AdnRules, PartOfSpeech};
 use crate::codec::{
     extract_inline_attrs, infer_pos_fallback, is_stopword, lex_words, noise_probability, split_clauses,
     EncodedClause, EncodedToken, SurfaceCodec,
 };
 use crate::math_model::{
     ActorId, AffectPAD, ConceptId, HybridStateVector, InvertedConceptIndex, KnowledgeManifold,
-    NumericConcept, PredictiveObserver, RelationId, TemperamentAndMorals, Vec64,
+    NumericConcept, PredictiveObserver, RelationId, SelfAgencyModel, TemperamentAndMorals, Vec64,
 };
-use crate::persistence::{append_line_sync, atomic_write, now_ms, sanitize_tsv_field, sha256_hex};
+use crate::persistence::{
+    append_line_sync, atomic_write, export_tsv_to_sqlite, now_ms, sanitize_tsv_field, sha256_hex,
+};
 use crate::sensor::{install_signal_handlers, is_ignored_path, AdaptiveSleeper, InotifyWatcher, STOP_REQUESTED};
 use crate::staging::{ActorProfile, StagingMemory};
 use crate::tools::{FileInterpreter, FileMimeTool, ToolRegistry};
@@ -22,7 +24,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -50,6 +52,8 @@ pub mod thought_code {
     pub const REFLECTION_CYCLE: u16 = 14;
     pub const SNAPSHOT_LOADED: u16 = 15;
     pub const TOOL_OBSERVATION: u16 = 16;
+    pub const EFFERENCE_MISMATCH: u16 = 17;
+    pub const MORAL_VETO: u16 = 18;
 
     pub fn label(code: u16) -> &'static str {
         match code {
@@ -69,6 +73,8 @@ pub mod thought_code {
             REFLECTION_CYCLE => "self_analysis_cycle",
             SNAPSHOT_LOADED => "snapshot_loaded",
             TOOL_OBSERVATION => "tool_observation",
+            EFFERENCE_MISMATCH => "efference_mismatch",
+            MORAL_VETO => "moral_veto",
             _ => "event",
         }
     }
@@ -143,9 +149,11 @@ pub struct InteractionRecord {
     pub score: f32,
 }
 
-/// Pre-rendered TSV buffers so heavy `atomic_write` (`fsync` + `rename`) always runs outside locks.
+/// Pre-rendered TSV buffers stamped with monotonic `epoch` so off-lock `write_atomic`
+/// never lets a stalled older snapshot overwrite a newer flush.
 #[derive(Debug, Clone)]
 pub struct StateRenderBuffers {
+    pub epoch: u64,
     pub dictionary_state: String,
     pub thoughts: String,
     pub impressions: String,
@@ -164,6 +172,17 @@ impl StateRenderBuffers {
         atomic_write(&iw.join("interlocutors.tsv"), self.interlocutors.as_bytes())?;
         atomic_write(&iw.join("staging.tsv"), self.staging.as_bytes())
     }
+
+    /// Epoch-ordered off-lock flush: skips stale renders whose `epoch <= last_written_epoch`.
+    pub fn write_atomic_ordered(&self, workspace_root: &Path, gate: &Mutex<u64>) -> Result<bool, String> {
+        let mut last_written = gate.lock().map_err(|_| "write gate poisoned".to_string())?;
+        if self.epoch > 0 && self.epoch <= *last_written {
+            return Ok(false);
+        }
+        self.write_atomic(workspace_root)?;
+        *last_written = self.epoch;
+        Ok(true)
+    }
 }
 
 pub struct EuglenaBrain {
@@ -172,6 +191,7 @@ pub struct EuglenaBrain {
     pub manifold: KnowledgeManifold,
     pub index: InvertedConceptIndex,
     pub observer: PredictiveObserver,
+    pub agency: SelfAgencyModel,
     pub affect: AffectPAD,
     pub morals: TemperamentAndMorals,
     pub staging: StagingMemory,
@@ -187,6 +207,8 @@ pub struct EuglenaBrain {
     pub known_rag_exts: BTreeSet<String>,
     pub tools: ToolRegistry,
     pub dirty_for_analysis: bool,
+    pub state_epoch: u64,
+    pub write_gate: Arc<Mutex<u64>>,
 }
 
 impl EuglenaBrain {
@@ -197,6 +219,7 @@ impl EuglenaBrain {
             manifold: KnowledgeManifold::default(),
             index: InvertedConceptIndex::default(),
             observer: PredictiveObserver::default(),
+            agency: SelfAgencyModel::default(),
             affect: AffectPAD::default(),
             morals: TemperamentAndMorals::default(),
             staging: StagingMemory::default(),
@@ -215,6 +238,8 @@ impl EuglenaBrain {
                 .collect(),
             tools: ToolRegistry::default(),
             dirty_for_analysis: false,
+            state_epoch: 1,
+            write_gate: Arc::new(Mutex::new(0)),
         };
         b.seed_defaults();
         b
@@ -379,8 +404,8 @@ impl EuglenaBrain {
     fn try_compose_pair(&mut self, left: &str, right: &str, ts_ms: u128) -> Result<Option<ConceptId>, ConceptId> {
         let l = normalize_surface(left);
         let r = normalize_surface(right);
-        let lid = canonical_id(b"c:", &l);
-        let rid = canonical_id(b"c:", &r);
+        let lid = canonical_id(b"m:", &l);
+        let rid = canonical_id(b"m:", &r);
         if let Some(&reason_id) = self.adn.compose_blocked.get(&(lid, rid)) {
             return Err(reason_id);
         }
@@ -388,57 +413,64 @@ impl EuglenaBrain {
             let cid = self.register_concept_numeric(&spec.combined, spec.pos, GROUND_COMPOSED, ts_ms);
             let l_reg = self.register_concept_numeric(&l, PartOfSpeech::Prefix, GROUND_CANONICAL, ts_ms);
             let r_reg = self.register_concept_numeric(&r, PartOfSpeech::Noun, GROUND_INFERRED, ts_ms);
-            let derived_rel = canonical_id(b"c:", "derived_from");
+            let derived_rel = canonical_concept_id("derived_from", PartOfSpeech::Relation);
             self.manifold.insert_edge(cid, derived_rel, l_reg, 0.6, GROUND_COMPOSED, ts_ms);
             self.manifold.insert_edge(cid, derived_rel, r_reg, 1.0, GROUND_COMPOSED, ts_ms);
             self.blend_composed_vec(cid, l_reg, r_reg);
             return Ok(Some(cid));
         }
         if let Some(prule) = self.adn.prefixes.get(&l).cloned() {
-            if let Some(stem_pos) = self.manifold.concepts.get(&rid).map(|c| c.pos) {
-                if AdnRules::check_prefix_pos(&prule, stem_pos) {
-                    let combined = format!("{l}{r}");
-                    let pos = PartOfSpeech::from_index(stem_pos.argmax());
-                    let cid = self.register_concept_numeric(&combined, pos, GROUND_COMPOSED, ts_ms);
-                    let l_reg = self.register_concept_numeric(&l, PartOfSpeech::Prefix, GROUND_CANONICAL, ts_ms);
-                    let derived_rel = canonical_id(b"c:", "derived_from");
-                    self.manifold.insert_edge(cid, derived_rel, l_reg, 0.6, GROUND_COMPOSED, ts_ms);
-                    self.manifold.insert_edge(cid, derived_rel, rid, 1.0, GROUND_COMPOSED, ts_ms);
-                    self.blend_composed_vec(cid, l_reg, rid);
-                    return Ok(Some(cid));
-                } else {
-                    return Err(rid);
+            if let Some((stem_id, stem_pos_e)) = self.codec.resolve_candidate(&r, false, false) {
+                if let Some(stem_pos) = self.manifold.concepts.get(&stem_id).map(|c| c.pos) {
+                    if AdnRules::check_prefix_pos(&prule, stem_pos) {
+                        let combined = format!("{l}{r}");
+                        let cid = self.register_concept_numeric(&combined, stem_pos_e, GROUND_COMPOSED, ts_ms);
+                        let l_reg = self.register_concept_numeric(&l, PartOfSpeech::Prefix, GROUND_CANONICAL, ts_ms);
+                        let derived_rel = canonical_concept_id("derived_from", PartOfSpeech::Relation);
+                        self.manifold.insert_edge(cid, derived_rel, l_reg, 0.6, GROUND_COMPOSED, ts_ms);
+                        self.manifold.insert_edge(cid, derived_rel, stem_id, 1.0, GROUND_COMPOSED, ts_ms);
+                        self.blend_composed_vec(cid, l_reg, stem_id);
+                        return Ok(Some(cid));
+                    } else {
+                        return Err(stem_id);
+                    }
                 }
             }
         }
         Ok(None)
     }
 
-    fn resolve_or_decompose_single(&mut self, word: &str, ts_ms: u128) -> ConceptId {
+    fn resolve_or_decompose_single(
+        &mut self,
+        word: &str,
+        seen_verb: bool,
+        seen_subject: bool,
+        ts_ms: u128,
+    ) -> ConceptId {
         let norm = normalize_surface(word);
-        let id = canonical_id(b"c:", &norm);
-        if self.manifold.concepts.contains_key(&id) {
+        if let Some((id, _)) = self.codec.resolve_candidate(&norm, seen_verb, seen_subject) {
             if let Some(c) = self.manifold.concepts.get_mut(&id) {
                 c.frequency = c.frequency.saturating_add(1);
                 c.last_ts_ms = c.last_ts_ms.max(ts_ms);
+                return id;
             }
-            return id;
         }
         // Prefix decomposition over existing manifold stems
         let prefixes: Vec<String> = self.adn.prefixes.keys().cloned().collect();
         for p in prefixes {
             if norm.len() > p.len() + 2 && norm.starts_with(&p) {
                 let stem = &norm[p.len()..];
-                let stem_id = canonical_id(b"c:", stem);
-                if self.manifold.concepts.contains_key(&stem_id) {
-                    match self.try_compose_pair(&p, stem, ts_ms) {
-                        Ok(Some(cid)) => return cid,
-                        Err(reason_id) => {
-                            let bad = self.register_concept_numeric(&norm, PartOfSpeech::Unknown, GROUND_NOISE, ts_ms);
-                            self.record_thought(thought_code::ADN_BLOCK, 0.90, bad, reason_id, 1.0, 0.0);
-                            return bad;
+                if let Some((stem_id, _)) = self.codec.resolve_candidate(stem, false, false) {
+                    if self.manifold.concepts.contains_key(&stem_id) {
+                        match self.try_compose_pair(&p, stem, ts_ms) {
+                            Ok(Some(cid)) => return cid,
+                            Err(reason_id) => {
+                                let bad = self.register_concept_numeric(&norm, PartOfSpeech::Unknown, GROUND_NOISE, ts_ms);
+                                self.record_thought(thought_code::ADN_BLOCK, 0.90, bad, reason_id, 1.0, 0.0);
+                                return bad;
+                            }
+                            Ok(None) => {}
                         }
-                        Ok(None) => {}
                     }
                 }
             }
@@ -448,13 +480,14 @@ impl EuglenaBrain {
         for suf in suffixes {
             if norm.len() > suf.surface.len() + 2 && norm.ends_with(&suf.surface) {
                 let stem = &norm[..norm.len() - suf.surface.len()];
-                let stem_id = canonical_id(b"c:", stem);
-                if let Some(stem_pos) = self.manifold.concepts.get(&stem_id).map(|c| c.pos) {
-                    if AdnRules::check_suffix_pos(&suf, stem_pos) {
-                        let cid = self.register_concept_numeric(&norm, suf.target_pos, GROUND_COMPOSED, ts_ms);
-                        let derived_rel = canonical_id(b"c:", "derived_from");
-                        self.manifold.insert_edge(cid, derived_rel, stem_id, 1.0, GROUND_COMPOSED, ts_ms);
-                        return cid;
+                if let Some((stem_id, _)) = self.codec.resolve_candidate(stem, false, false) {
+                    if let Some(stem_pos) = self.manifold.concepts.get(&stem_id).map(|c| c.pos) {
+                        if AdnRules::check_suffix_pos(&suf, stem_pos) {
+                            let cid = self.register_concept_numeric(&norm, suf.target_pos, GROUND_COMPOSED, ts_ms);
+                            let derived_rel = canonical_concept_id("derived_from", PartOfSpeech::Relation);
+                            self.manifold.insert_edge(cid, derived_rel, stem_id, 1.0, GROUND_COMPOSED, ts_ms);
+                            return cid;
+                        }
                     }
                 }
             }
@@ -500,20 +533,29 @@ impl EuglenaBrain {
             }
 
             let mut raw_tokens: Vec<EncodedToken> = Vec::new();
+            let mut seen_verb = false;
+            let mut seen_subject = false;
             let mut i = 0usize;
             while i < words.len() {
                 let max_span = self.codec.max_phrase_words.min(words.len() - i);
                 let mut matched_span = None;
                 for span in (2..=max_span).rev() {
                     let cand = words[i..i + span].join(" ");
-                    let cid = canonical_id(b"c:", &cand);
-                    if let Some(nc) = self.manifold.concepts.get(&cid) {
-                        matched_span = Some((span, cid, PartOfSpeech::from_index(nc.pos.argmax()), nc.pos, if nc.grounding <= GROUND_NOISE + 0.01 { 0.9 } else { 0.0 }));
-                        break;
+                    if let Some(&(cid, _)) = self.codec.multiword_phrases.get(&cand) {
+                        if let Some(nc) = self.manifold.concepts.get(&cid) {
+                            let pos = PartOfSpeech::from_index(nc.pos.argmax());
+                            matched_span = Some((span, cid, pos, nc.pos, if nc.grounding <= GROUND_NOISE + 0.01 { 0.9 } else { 0.0 }));
+                            break;
+                        }
                     }
                 }
                 if let Some((span, cid, pos, simplex, ns)) = matched_span {
                     total_terms += 1;
+                    if matches!(pos, PartOfSpeech::Verb | PartOfSpeech::Relation) {
+                        seen_verb = true;
+                    } else if pos.is_entity_like() {
+                        seen_subject = true;
+                    }
                     raw_tokens.push(EncodedToken {
                         concept_id: cid,
                         pos,
@@ -529,11 +571,17 @@ impl EuglenaBrain {
                         Ok(Some(cid)) => {
                             let nc = self.manifold.concepts.get(&cid).unwrap();
                             let simplex = nc.pos;
+                            let pos = PartOfSpeech::from_index(simplex.argmax());
+                            if matches!(pos, PartOfSpeech::Verb | PartOfSpeech::Relation) {
+                                seen_verb = true;
+                            } else if pos.is_entity_like() {
+                                seen_subject = true;
+                            }
                             self.record_thought(thought_code::ADN_COMPOSE, 0.85, cid, 0, 1.0, 0.0);
                             total_terms += 1;
                             raw_tokens.push(EncodedToken {
                                 concept_id: cid,
-                                pos: PartOfSpeech::from_index(simplex.argmax()),
+                                pos,
                                 pos_simplex: simplex,
                                 noise_score: 0.0,
                             });
@@ -552,28 +600,46 @@ impl EuglenaBrain {
                     total_terms += 1;
                     if let Some((actor_id, ts_ms, allow_corr, record_staging)) = stage_actor {
                         let norm = normalize_surface(w);
-                        let cid = canonical_id(b"c:", &norm);
-                        if let Some(nc) = self.manifold.concepts.get(&cid) {
-                            let ns = if nc.grounding <= GROUND_NOISE + 0.01 { 0.95 } else { 0.0 };
+                        let existing_hit = self
+                            .codec
+                            .resolve_candidate(&norm, seen_verb, seen_subject)
+                            .and_then(|(cid, cand_pos)| {
+                                self.manifold
+                                    .concepts
+                                    .get(&cid)
+                                    .map(|nc| (cid, cand_pos, nc.pos, nc.grounding))
+                            });
+                        if let Some((cid, cand_pos, pos_simplex, grounding)) = existing_hit {
+                            let ns = if grounding <= GROUND_NOISE + 0.01 { 0.95 } else { 0.0 };
                             if ns >= 0.5 {
                                 noise_terms += 1;
                             }
+                            if matches!(cand_pos, PartOfSpeech::Verb | PartOfSpeech::Relation) {
+                                seen_verb = true;
+                            } else if cand_pos.is_entity_like() {
+                                seen_subject = true;
+                            }
                             raw_tokens.push(EncodedToken {
                                 concept_id: cid,
-                                pos: PartOfSpeech::from_index(nc.pos.argmax()),
-                                pos_simplex: nc.pos,
+                                pos: cand_pos,
+                                pos_simplex,
                                 noise_score: ns,
                             });
                         } else {
                             let np = noise_probability(&norm);
                             let pos = if np >= 0.5 { PartOfSpeech::Unknown } else { infer_pos_fallback(&norm) };
+                            let cid = canonical_concept_id(&norm, pos);
                             let simplex = pos.to_simplex();
                             if np >= 0.5 {
                                 noise_terms += 1;
                             }
+                            if matches!(pos, PartOfSpeech::Verb | PartOfSpeech::Relation) {
+                                seen_verb = true;
+                            } else if pos.is_entity_like() {
+                                seen_subject = true;
+                            }
                             if record_staging {
-                                // Only intern clean/candidate label in outer codec for human debugging; StagingMemory stays numeric
-                                self.codec.id_to_surface.entry(cid).or_insert(norm);
+                                self.codec.intern_concept(&norm, pos);
                                 self.staging.record_concept(cid, simplex, np, actor_id, ts_ms, allow_corr);
                             }
                             raw_tokens.push(EncodedToken {
@@ -584,12 +650,18 @@ impl EuglenaBrain {
                             });
                         }
                     } else {
-                        let cid = self.resolve_or_decompose_single(w, ts_now);
+                        let cid = self.resolve_or_decompose_single(w, seen_verb, seen_subject, ts_now);
                         let nc = self.manifold.concepts.get(&cid).unwrap();
+                        let pos = PartOfSpeech::from_index(nc.pos.argmax());
+                        if matches!(pos, PartOfSpeech::Verb | PartOfSpeech::Relation) {
+                            seen_verb = true;
+                        } else if pos.is_entity_like() {
+                            seen_subject = true;
+                        }
                         let ns = if nc.grounding <= GROUND_NOISE + 0.01 { 0.95 } else { 0.0 };
                         raw_tokens.push(EncodedToken {
                             concept_id: cid,
-                            pos: PartOfSpeech::from_index(nc.pos.argmax()),
+                            pos,
                             pos_simplex: nc.pos,
                             noise_score: ns,
                         });
@@ -783,9 +855,17 @@ impl EuglenaBrain {
                     loaded += 1;
                 }
                 Some("DICT_LINK") if cols.len() >= 5 => {
-                    let s = canonical_id(b"c:", cols[1]);
+                    let s = cols[1]
+                        .parse::<ConceptId>()
+                        .ok()
+                        .or_else(|| self.codec.resolve_candidate(cols[1], false, false).map(|(id, _)| id))
+                        .unwrap_or_else(|| canonical_concept_id(cols[1], PartOfSpeech::Noun));
                     let r = self.register_concept_numeric(cols[2], PartOfSpeech::Relation, GROUND_INFERRED, ts);
-                    let d = canonical_id(b"c:", cols[3]);
+                    let d = cols[3]
+                        .parse::<ConceptId>()
+                        .ok()
+                        .or_else(|| self.codec.resolve_candidate(cols[3], true, true).map(|(id, _)| id))
+                        .unwrap_or_else(|| canonical_concept_id(cols[3], PartOfSpeech::Noun));
                     let w = cols[4].parse::<f32>().unwrap_or(0.5);
                     if self.manifold.concepts.contains_key(&s) && self.manifold.concepts.contains_key(&d) {
                         self.manifold.insert_edge(s, r, d, w, GROUND_INFERRED, ts);
@@ -1025,6 +1105,7 @@ impl EuglenaBrain {
             prev.surprise = surprise;
             prev.efficiency = efficiency;
 
+            self.state_epoch += 1;
             self.dirty_for_analysis = true;
             self.record_thought(thought_code::FILE_DELTA, 0.95, file_id, 0, surprise, efficiency);
             return Ok(IngestOutcome::DeltaStored {
@@ -1064,6 +1145,7 @@ impl EuglenaBrain {
                 efficiency,
             },
         );
+        self.state_epoch += 1;
         self.dirty_for_analysis = true;
         self.record_thought(thought_code::FILE_ADDED, 0.95, file_id, 0, surprise, efficiency);
         Ok(IngestOutcome::Added {
@@ -1083,7 +1165,13 @@ impl EuglenaBrain {
     }
 
     pub fn lookup_concept_id(&self, phrase: &str) -> Option<ConceptId> {
-        let id = canonical_id(b"c:", phrase);
+        self.codec
+            .resolve_candidate(phrase, false, false)
+            .and_then(|(id, _)| self.manifold.concepts.contains_key(&id).then_some(id))
+    }
+
+    pub fn lookup_concept_with_pos(&self, phrase: &str, pos: PartOfSpeech) -> Option<ConceptId> {
+        let id = canonical_concept_id(phrase, pos);
         self.manifold.concepts.contains_key(&id).then_some(id)
     }
 
@@ -1165,23 +1253,96 @@ impl EuglenaBrain {
         removed
     }
 
-    /// Invoke discovered workspace tools (`man-pages`, `agent-browser`, `linux-kb`) on a query term and feed findings into the manifold.
-    pub fn probe_workspace_tools(&mut self, term: &str) -> Vec<String> {
+    /// Invoke discovered workspace tools with full L1/L4/L6 **Action Efference + Moral Gate**:
+    /// checks `TemperamentAndMorals::violates`, computes expected vs actual `Vec64` prediction error,
+    /// and routes untrusted tool discoveries into `StagingMemory` rather than canonical truth.
+    pub fn probe_workspace_tools_with_efference(
+        &mut self,
+        term: &str,
+        harm_risk: f32,
+        deception_risk: f32,
+        entropy_risk: f32,
+    ) -> Result<(f32, f32, Vec<String>), String> {
         let ts = now_ms();
+        let target_id = canonical_concept_id(term, PartOfSpeech::Unknown);
+        let action_id = canonical_id(b"act:", &format!("tool_probe:{term}"));
+        let predicted = self
+            .manifold
+            .concepts
+            .get(&target_id)
+            .map(|c| c.vec)
+            .unwrap_or_else(|| Vec64::from_seed(target_id, 1.0));
+
+        if self.morals.violates(harm_risk, deception_risk, entropy_risk) {
+            self.agency
+                .record_efference(action_id, target_id, predicted, Vec64::zero(), false, ts);
+            self.record_thought(
+                thought_code::MORAL_VETO,
+                0.99,
+                action_id,
+                target_id,
+                self.morals.moral_violation_score(harm_risk, deception_risk, entropy_risk),
+                0.0,
+            );
+            self.affect = self.affect.blend(
+                AffectPAD {
+                    valence: -0.60,
+                    arousal: 0.70,
+                    dominance: 0.40,
+                },
+                0.35,
+            );
+            self.state_epoch += 1;
+            self.dirty_for_analysis = true;
+            return Err("moral_veto: unsafe tool action rejected".to_string());
+        }
+
         let obs = self.tools.probe_term(term);
         let mut summaries = Vec::with_capacity(obs.len());
+        let mut actual = Vec64::zero();
         for o in obs {
+            let tool_actor = self.codec.intern_actor(&format!("tool:{}", o.tool_name));
             for (s, r, dst) in &o.discovered_facts {
-                let sid = self.register_concept_numeric(s, PartOfSpeech::Noun, GROUND_INFERRED, ts);
-                let rid = self.register_concept_numeric(r, PartOfSpeech::Relation, GROUND_CANONICAL, ts);
-                let did = self.register_concept_numeric(dst, PartOfSpeech::Noun, GROUND_CANONICAL, ts);
-                self.manifold.insert_edge(sid, rid, did, o.confidence, GROUND_INFERRED, ts);
+                let sid = self.codec.intern_concept(s, PartOfSpeech::Noun);
+                let rid = self.codec.intern_concept(r, PartOfSpeech::Relation);
+                let did = self.codec.intern_concept(dst, PartOfSpeech::Noun);
+                // Untrusted external tool findings enter quarantined StagingMemory first (promote via corroboration)
+                self.staging
+                    .record_concept(sid, PartOfSpeech::Noun.to_simplex(), 0.0, tool_actor, ts, true);
+                self.staging
+                    .record_concept(did, PartOfSpeech::Noun.to_simplex(), 0.0, tool_actor, ts, true);
+                self.staging.record_edge(sid, rid, did, tool_actor, ts, true);
+                actual.add_scaled(&Vec64::from_seed(sid ^ did, 1.0), o.confidence);
                 self.record_thought(thought_code::TOOL_OBSERVATION, o.confidence, sid, did, 1.0, 0.0);
             }
             summaries.push(format!("[{}] {}", o.tool_name, o.summary));
         }
+        actual.normalize();
+        let (err_l2, surprise) = self
+            .agency
+            .record_efference(action_id, target_id, predicted, actual, true, ts);
+        if surprise > 0.40 {
+            self.record_thought(thought_code::EFFERENCE_MISMATCH, 0.85, action_id, target_id, err_l2, surprise);
+        }
+        let promoted = self.promote_corroborated_staging();
+        let _ = self.observer.observe(&actual, 0.15);
+        self.affect = self.affect.blend(
+            AffectPAD {
+                valence: if promoted > 0 { 0.45 } else { 0.15 },
+                arousal: (0.25 + 0.50 * surprise).clamp(0.0, 1.0),
+                dominance: 0.30,
+            },
+            0.25,
+        );
+        self.state_epoch += 1;
         self.dirty_for_analysis = true;
-        summaries
+        Ok((err_l2, surprise, summaries))
+    }
+
+    pub fn probe_workspace_tools(&mut self, term: &str) -> Vec<String> {
+        self.probe_workspace_tools_with_efference(term, 0.0, 0.0, 0.0)
+            .map(|(_, _, s)| s)
+            .unwrap_or_default()
     }
 
     pub fn ask_as(
@@ -1519,8 +1680,59 @@ impl EuglenaBrain {
             self.observer.last_surprise,
             self.affect.valence,
         );
+        self.state_epoch += 1;
         self.dirty_for_analysis = false;
         insights + 1
+    }
+
+    /// Export canonical concepts, weighted edges, and interactions into a local SQLite WAL file via `/usr/bin/sqlite3`.
+    pub fn export_sqlite(&self, db_path: &Path) -> Result<(), String> {
+        let mut sql = String::from(
+            "PRAGMA journal_mode=WAL;\n\
+             CREATE TABLE IF NOT EXISTS concepts(id TEXT PRIMARY KEY, surface TEXT, pos TEXT, grounding REAL, freq INTEGER);\n\
+             CREATE TABLE IF NOT EXISTS edges(src TEXT, rel TEXT, dst TEXT, weight REAL, grounding REAL, PRIMARY KEY(src, rel, dst));\n\
+             CREATE TABLE IF NOT EXISTS interactions(ts_ms INTEGER, actor TEXT, question TEXT, score REAL);\n\
+             BEGIN TRANSACTION;\n\
+             DELETE FROM concepts;\n\
+             DELETE FROM edges;\n\
+             DELETE FROM interactions;\n",
+        );
+        let esc = |s: &str| s.replace('\'', "''");
+        for (&id, c) in &self.manifold.concepts {
+            let surf = self.codec.decode(id).unwrap_or("?");
+            let pos = format!("{:?}", PartOfSpeech::from_index(c.pos.argmax()));
+            sql.push_str(&format!(
+                "INSERT INTO concepts VALUES('{}','{}','{}',{:.3},{});\n",
+                id,
+                esc(surf),
+                pos,
+                c.grounding,
+                c.frequency
+            ));
+        }
+        for (&(s, r, d), e) in &self.manifold.edges {
+            let rel = self.codec.decode(r).unwrap_or("rel");
+            sql.push_str(&format!(
+                "INSERT INTO edges VALUES('{}','{}','{}',{:.3},{:.3});\n",
+                s,
+                esc(rel),
+                d,
+                e.weight,
+                e.grounding
+            ));
+        }
+        for rec in &self.interactions {
+            let actor = self.codec.decode(rec.actor_id).unwrap_or("user");
+            sql.push_str(&format!(
+                "INSERT INTO interactions VALUES({},'{}','{}',{:.3});\n",
+                rec.ts_ms,
+                esc(actor),
+                esc(&rec.question),
+                rec.score
+            ));
+        }
+        sql.push_str("COMMIT;\n");
+        export_tsv_to_sqlite(db_path, &sql)
     }
 
     pub fn append_interaction_tsv(
@@ -1589,14 +1801,12 @@ impl EuglenaBrain {
             ));
         }
         for (&(s, r, d), e) in &self.manifold.edges {
-            let ss = self.codec.decode(s).unwrap_or("?");
             let rs = self.codec.decode(r).unwrap_or("rel");
-            let ds = self.codec.decode(d).unwrap_or("?");
             dict_out.push_str(&format!(
                 "DICT_LINK\t{}\t{}\t{}\t{:.3}\n",
-                sanitize_tsv_field(ss),
+                s,
                 sanitize_tsv_field(rs),
-                sanitize_tsv_field(ds),
+                d,
                 e.weight
             ));
         }
@@ -1708,6 +1918,7 @@ impl EuglenaBrain {
         }
 
         StateRenderBuffers {
+            epoch: self.state_epoch,
             dictionary_state: dict_out,
             thoughts: th_out,
             impressions: imp_out,
@@ -1718,7 +1929,10 @@ impl EuglenaBrain {
     }
 
     pub fn save_all_state(&self, workspace_root: &Path) -> Result<(), String> {
-        self.render_all_state().write_atomic(workspace_root)
+        let _ = self
+            .render_all_state()
+            .write_atomic_ordered(workspace_root, &self.write_gate)?;
+        Ok(())
     }
 }
 
@@ -1745,15 +1959,15 @@ pub fn spawn_self_analysis_thread(
                 let rendered_opt = if let Ok(mut guard) = brain.write() {
                     if guard.dirty_for_analysis {
                         let insights = guard.run_self_analysis_cycle();
-                        Some((insights, guard.render_all_state()))
+                        Some((insights, guard.render_all_state(), Arc::clone(&guard.write_gate)))
                     } else {
                         None
                     }
                 } else {
                     None
                 };
-                if let Some((insights, rendered)) = rendered_opt {
-                    let _ = rendered.write_atomic(&workspace_root);
+                if let Some((insights, rendered, gate)) = rendered_opt {
+                    let _ = rendered.write_atomic_ordered(&workspace_root, &gate);
                     println!("[euglena:reflect] synthesized {insights} innerworld metrics");
                 }
             }
@@ -1818,12 +2032,12 @@ pub fn watch_folder(dir: &Path, workspace_root: &Path) -> Result<(), String> {
                     Err(e) => eprintln!("[euglena] error {}: {e}", p.display()),
                 }
             }
-            Some(guard.render_all_state())
+            Some((guard.render_all_state(), Arc::clone(&guard.write_gate)))
         } else {
             None
         };
-        if let Some(rendered) = rendered_opt {
-            let _ = rendered.write_atomic(workspace_root);
+        if let Some((rendered, gate)) = rendered_opt {
+            let _ = rendered.write_atomic_ordered(workspace_root, &gate);
         }
     }
     let _ = analyzer.join();
@@ -1880,24 +2094,24 @@ pub fn interact_loop(dir: &Path, workspace_root: &Path, initial_speaker: &str) -
             let rendered_opt = if let Ok(mut guard) = brain.write() {
                 let removed = guard.rollback_interlocutor(rest);
                 println!("[euglena] quarantined `{}` (purged {removed} staged entries)", rest.trim());
-                Some(guard.render_all_state())
+                Some((guard.render_all_state(), Arc::clone(&guard.write_gate)))
             } else {
                 None
             };
-            if let Some(rendered) = rendered_opt {
-                let _ = rendered.write_atomic(workspace_root);
+            if let Some((rendered, gate)) = rendered_opt {
+                let _ = rendered.write_atomic_ordered(workspace_root, &gate);
             }
             continue;
         }
         if trimmed == "/analyze" {
             let rendered_opt = if let Ok(mut guard) = brain.write() {
                 let c = guard.run_self_analysis_cycle();
-                Some((c, guard.render_all_state()))
+                Some((c, guard.render_all_state(), Arc::clone(&guard.write_gate)))
             } else {
                 None
             };
-            if let Some((c, rendered)) = rendered_opt {
-                let _ = rendered.write_atomic(workspace_root);
+            if let Some((c, rendered, gate)) = rendered_opt {
+                let _ = rendered.write_atomic_ordered(workspace_root, &gate);
                 println!("[euglena] self-analysis ran ({c} metrics)");
             }
             continue;
@@ -1936,11 +2150,12 @@ pub fn interact_loop(dir: &Path, workspace_root: &Path, initial_speaker: &str) -
             let sp_id = guard.codec.intern_actor(&speaker);
             let sp_lbl = guard.codec.decode(sp_id).unwrap_or("user").to_string();
             let rendered = guard.render_all_state();
-            Some((reply, rec, sp_lbl, guard.interactions.len(), rendered))
+            let gate = Arc::clone(&guard.write_gate);
+            Some((reply, rec, sp_lbl, guard.interactions.len(), rendered, gate))
         } else {
             None
         };
-        if let Some((reply, rec_opt, sp_lbl, total_cnt, rendered)) = post_turn {
+        if let Some((reply, rec_opt, sp_lbl, total_cnt, rendered, gate)) = post_turn {
             if let Some(rec) = rec_opt {
                 let _ = EuglenaBrain::append_interaction_tsv(&interactions_log, &sp_lbl, &rec);
             }
@@ -1949,7 +2164,7 @@ pub fn interact_loop(dir: &Path, workspace_root: &Path, initial_speaker: &str) -
                     let _ = guard.compact_interactions_tsv(&interactions_log, 2048);
                 }
             }
-            let _ = rendered.write_atomic(workspace_root);
+            let _ = rendered.write_atomic_ordered(workspace_root, &gate);
             println!("[{speaker}] -> {reply}");
         }
     }
@@ -2013,8 +2228,29 @@ pub fn cli_main() {
             let ws = PathBuf::from(args.get(3).map(|s| s.as_str()).unwrap_or("."));
             let mut brain = EuglenaBrain::with_workspace(&ws);
             let active = brain.tools.active_tool_names();
-            let found = brain.probe_workspace_tools(&args[2]);
-            println!("active_tools={active:?}\nobservations={found:?}");
+            match brain.probe_workspace_tools_with_efference(&args[2], 0.0, 0.0, 0.0) {
+                Ok((err, surp, obs)) => println!(
+                    "active_tools={active:?}\nefference=(l2={err:.3}, surprise={surp:.3})\nobservations={obs:?}"
+                ),
+                Err(e) => {
+                    eprintln!("blocked: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("export-sqlite") if args.len() >= 4 => {
+            let ws = PathBuf::from(&args[2]);
+            let db = PathBuf::from(&args[3]);
+            let mut brain = EuglenaBrain::with_workspace(&ws);
+            let inbox = ws.join("sensors").join("inbox");
+            if inbox.exists() {
+                scan_dir_into(&mut brain, &inbox);
+            }
+            if let Err(e) = brain.export_sqlite(&db) {
+                eprintln!("euglena export-sqlite error: {e}");
+                std::process::exit(1);
+            }
+            println!("exported SQLite WAL DB to {}", db.display());
         }
         Some("compare") if args.len() >= 4 => {
             let ws = PathBuf::from(args.get(4).map(|s| s.as_str()).unwrap_or("."));
@@ -2052,7 +2288,7 @@ pub fn cli_main() {
             println!("{reply}");
         }
         _ => {
-            eprintln!("Usage:\n  euglena watch <dir> [workspace_root]\n  euglena interact [dir] [workspace_root] [--speaker <name>]\n  euglena tools <term> [workspace_root]\n  euglena compare <file_a> <file_b> [workspace_root]\n  euglena ask <dir> [--speaker <name>] [--workspace <root>] <question>");
+            eprintln!("Usage:\n  euglena watch <dir> [workspace_root]\n  euglena interact [dir] [workspace_root] [--speaker <name>]\n  euglena tools <term> [workspace_root]\n  euglena export-sqlite <workspace_root> <db_path>\n  euglena compare <file_a> <file_b> [workspace_root]\n  euglena ask <dir> [--speaker <name>] [--workspace <root>] <question>");
             std::process::exit(1);
         }
     }
@@ -2169,7 +2405,7 @@ mod tests {
         brain.save_all_state(&ws).unwrap();
         let mut hydrated = EuglenaBrain::with_workspace(&ws);
         assert_eq!(hydrated.lookup_concept_id("fire"), Some(fire1));
-        assert!(hydrated.staging.concepts.contains_key(&canonical_id(b"c:", "epigenetics")));
+        assert!(hydrated.staging.concepts.contains_key(&canonical_concept_id("epigenetics", PartOfSpeech::Noun)));
         let recall = hydrated.ask_as("carol", "What did epigenetics guide?", None);
         assert!(recall.contains("with=alice") || hydrated.lookup_concept_id("epigenetics").is_some());
         assert!(hydrated.lookup_concept_id("epigenetics").is_some());
@@ -2186,7 +2422,7 @@ mod tests {
         let mut initial = EuglenaBrain::new();
         initial.tools = ToolRegistry::discover(Path::new("."));
         let obs = initial.probe_workspace_tools("ls");
-        assert!(obs.iter().any(|s| s.contains("man-pages")) || initial.tools.active_tool_names().is_empty() == false);
+        assert!(obs.iter().any(|s| s.contains("man-pages")) || !initial.tools.active_tool_names().is_empty());
 
         initial.ingest_content("g.md", FileInterpreter::KnownRagText { format: "md".into() }, "Awareness harmonizes curiosity.").unwrap();
         initial.ask_as("alice", "Thanks, how does curiosity work?", None);
@@ -2209,5 +2445,96 @@ mod tests {
         assert!(ws.join("innerworld").join("staging.tsv").exists());
         STOP_REQUESTED.store(false, Ordering::Relaxed);
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn homonym_disambiguation_separates_verb_vs_noun_ids() {
+        let mut brain = EuglenaBrain::new();
+        let watch_verb = brain.register_concept_numeric("watch", PartOfSpeech::Verb, GROUND_CANONICAL, 10);
+        let watch_noun = brain.register_concept_numeric("watch", PartOfSpeech::Noun, GROUND_CANONICAL, 10);
+        assert_ne!(watch_verb, watch_noun, "homonyms must keep distinct pos-grouped ConceptIds");
+
+        let (clauses, _, _) = brain.encode_clauses("Engineers watch the watch.", None);
+        assert_eq!(clauses[0].predicate_ids, vec![watch_verb]);
+        assert!(clauses[0].object_ids.contains(&watch_noun));
+    }
+
+    #[test]
+    fn action_efference_predicts_observes_stages_and_enforces_moral_veto() {
+        let mut brain = EuglenaBrain::new();
+        brain.tools = ToolRegistry::discover(Path::new("."));
+
+        // Safe action executes with efference mismatch measurement and routes tool facts into staging
+        let (err_l2, surprise, obs) = brain
+            .probe_workspace_tools_with_efference("ls", 0.0, 0.0, 0.0)
+            .expect("safe tool call should pass morals");
+        assert!(err_l2 >= 0.0 && surprise >= 0.0);
+        if !obs.is_empty() {
+            assert_eq!(brain.agency.history.len(), 1);
+            assert!(brain.agency.history[0].allowed);
+            // Single-tool output must stay staged unless corroborated by >= 2 tools or corpus
+            assert!(!brain.staging.concepts.is_empty() || !brain.staging.edges.is_empty());
+        }
+
+        // Harmful / deceptive action trips TemperamentAndMorals veto BEFORE execution
+        let blocked = brain.probe_workspace_tools_with_efference("danger_probe", 0.90, 0.80, 0.60);
+        assert!(blocked.is_err());
+        assert_eq!(brain.agency.vetoed_actions, 1);
+        assert!(brain.thoughts.iter().any(|t| t.kind_code == thought_code::MORAL_VETO));
+    }
+
+    #[test]
+    fn snapshot_epoch_prevents_out_of_order_disk_clobber() {
+        let ws = PathBuf::from("/tmp/euglena_epoch_order");
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+
+        let mut brain = EuglenaBrain::new();
+        brain.state_epoch = 5;
+        let newer = brain.render_all_state();
+        brain.state_epoch = 3;
+        let stale = brain.render_all_state();
+
+        assert!(newer.write_atomic_ordered(&ws, &brain.write_gate).unwrap());
+        // Stale epoch=3 arriving after epoch=5 must be skipped cleanly
+        assert!(!stale.write_atomic_ordered(&ws, &brain.write_gate).unwrap());
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn benchmark_5000_concepts_inverted_index_recall_and_latency() {
+        let mut brain = EuglenaBrain::new();
+        // Seed 260 synthetic documents x 20 unique concepts = 5,200 concepts
+        for doc_idx in 0..260 {
+            let mut body = String::new();
+            for j in 0..20 {
+                body.push_str(&format!("synconcept_{doc_idx}_{j} "));
+            }
+            if doc_idx == 173 {
+                body.push_str("unique_needle_alpha triggers unique_needle_beta.");
+            } else {
+                body.push_str("routine background noise flow.");
+            }
+            brain
+                .ingest_content(
+                    &format!("doc_{doc_idx}.txt"),
+                    FileInterpreter::KnownRagText { format: "txt".into() },
+                    &body,
+                )
+                .unwrap();
+        }
+
+        assert!(
+            brain.manifold.concepts.len() >= 5_200,
+            "concepts={}",
+            brain.manifold.concepts.len()
+        );
+
+        let t0 = std::time::Instant::now();
+        let ans = brain.ask_as("bench", "Does unique_needle_alpha trigger unique_needle_beta?", None);
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert!(ans.contains("doc_173.txt"), "expected doc_173.txt, got: {ans}");
+        assert!(elapsed_ms < 250, "5k-concept recall took {elapsed_ms}ms");
     }
 }
