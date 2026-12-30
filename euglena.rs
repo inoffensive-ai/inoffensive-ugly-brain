@@ -11,12 +11,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,7 +24,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 // 1. Linux `inotify` + `poll` + `SIGINT/SIGTERM` FFI (Zero External Crates)
 // ============================================================================
 
-const IN_MODIFY: u32 = 0x0000_0002;
 const IN_CLOSE_WRITE: u32 = 0x0000_0008;
 const IN_MOVED_TO: u32 = 0x0000_0080;
 const IN_CREATE: u32 = 0x0000_0100;
@@ -86,7 +85,8 @@ impl InotifyWatcher {
     fn add_dir(&mut self, dir: &Path) -> Result<(), String> {
         let mut cpath = dir.to_string_lossy().as_bytes().to_vec();
         cpath.push(0);
-        let mask = IN_CLOSE_WRITE | IN_CREATE | IN_MODIFY | IN_MOVED_TO;
+        // Prefer IN_CLOSE_WRITE | IN_MOVED_TO over IN_MODIFY so half-written files aren't read mid-flush
+        let mask = IN_CLOSE_WRITE | IN_CREATE | IN_MOVED_TO;
         let wd = unsafe { inotify_add_watch(self.fd, cpath.as_ptr(), mask) };
         if wd < 0 {
             return Err(format!("inotify_add_watch failed for {}", dir.display()));
@@ -193,7 +193,7 @@ pub enum FileInterpreter {
     UnsupportedBinary { mime: String },
 }
 
-pub trait OnlineSchemaResolver: Send {
+pub trait OnlineSchemaResolver: Send + Sync {
     fn lookup_interpreter(&self, mime_or_ext: &str) -> Option<String>;
     fn lookup_word_semantics(&self, _word: &str) -> Option<(PartOfSpeech, Vec<String>)> {
         None
@@ -308,6 +308,49 @@ pub enum WordGrounding {
     Composed,
     InferredContext,
     UnresolvedNoise,
+}
+
+impl WordGrounding {
+    fn from_str(s: &str) -> Self {
+        match s.trim() {
+            "Canonical" => Self::Canonical,
+            "Composed" => Self::Composed,
+            "InferredContext" => Self::InferredContext,
+            _ => Self::UnresolvedNoise,
+        }
+    }
+}
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Crash-safe file replacement: write sibling temp file -> fsync file -> atomic rename -> best-effort dir fsync.
+pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("euglena");
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{fname}.tmp.{}.{seq}", process::id()));
+
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|e| format!("open tmp {}: {e}", tmp.display()))?;
+        f.write_all(data).map_err(|e| format!("write tmp {}: {e}", tmp.display()))?;
+        f.sync_all().map_err(|e| format!("sync tmp {}: {e}", tmp.display()))?;
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename {} -> {}: {e}", tmp.display(), path.display())
+    })?;
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -510,9 +553,8 @@ pub struct DictionaryEntry {
 }
 
 /// The dictionary itself is a semantic Vector + Graph with meanings, ontology attributes,
-/// morpheme rules, and derived-concept links attached directly to token IDs.
+/// morpheme rules, and derived-concept links attached directly to deterministic content-hashed token IDs.
 pub struct ConceptDictionary {
-    next_id: ConceptId,
     phrase_to_id: HashMap<String, ConceptId>,
     entries: BTreeMap<ConceptId, DictionaryEntry>,
     max_phrase_words: usize,
@@ -520,9 +562,35 @@ pub struct ConceptDictionary {
 }
 
 impl ConceptDictionary {
+    /// Deterministic content-addressed 32-bit `ConceptId` derived from normalized phrase surface.
+    pub fn canonical_id_for(phrase: &str) -> ConceptId {
+        let norm = normalize_phrase(phrase);
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in b"euglena:concept:v1:" {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        for &b in norm.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        let folded = ((h >> 32) as u32) ^ (h as u32);
+        if folded == 0 { 1 } else { folded }
+    }
+
+    fn allocate_id_for_norm(&self, norm: &str) -> ConceptId {
+        let mut id = Self::canonical_id_for(norm);
+        while let Some(existing) = self.entries.get(&id) {
+            if existing.surface == norm {
+                return id;
+            }
+            id = if id == u32::MAX { 1 } else { id + 1 };
+        }
+        id
+    }
+
     pub fn with_defaults() -> Self {
         let mut d = Self {
-            next_id: 1,
             phrase_to_id: HashMap::new(),
             entries: BTreeMap::new(),
             max_phrase_words: 1,
@@ -610,8 +678,7 @@ impl ConceptDictionary {
         if words > self.max_phrase_words {
             self.max_phrase_words = words;
         }
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.allocate_id_for_norm(&norm);
         let tag_set: BTreeSet<String> = tags.iter().map(|s| (*s).to_string()).collect();
         self.phrase_to_id.insert(norm.clone(), id);
         self.entries.insert(
@@ -927,6 +994,178 @@ pub struct InterlocutorProfile {
     pub last_seen_ms: u128,
     pub topic_weights: BTreeMap<ConceptId, f32>,
     pub avg_sentiment: f32,
+    pub quarantined: bool,
+    pub total_mentions: usize,
+    pub noise_mentions: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct StagedConcept {
+    pub surface: String,
+    pub pos: PartOfSpeech,
+    pub is_noise: bool,
+    pub speakers: BTreeSet<String>,
+    pub mentions: usize,
+    pub first_ts_ms: u128,
+    pub last_ts_ms: u128,
+    pub promoted: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct StagedEdge {
+    pub src: String,
+    pub rel: String,
+    pub dst: String,
+    pub speakers: BTreeSet<String>,
+    pub mentions: usize,
+    pub first_ts_ms: u128,
+    pub last_ts_ms: u128,
+    pub promoted: bool,
+}
+
+/// Quarantined two-tier learning buffer for interaction queries (`ask_as`): nothing written by
+/// an external interlocutor mutates canonical `ConceptDictionary` or `ConceptGraph` without corroboration.
+#[derive(Debug, Clone, Default)]
+pub struct StagingMemory {
+    pub staged_concepts: BTreeMap<String, StagedConcept>,
+    pub staged_edges: BTreeMap<(String, String, String), StagedEdge>,
+}
+
+impl StagingMemory {
+    pub fn record_concept(
+        &mut self,
+        surface: &str,
+        pos: PartOfSpeech,
+        is_noise: bool,
+        speaker: &str,
+        ts_ms: u128,
+        allow_corroboration: bool,
+    ) {
+        let entry = self.staged_concepts.entry(surface.to_string()).or_insert_with(|| StagedConcept {
+            surface: surface.to_string(),
+            pos,
+            is_noise,
+            speakers: BTreeSet::new(),
+            mentions: 0,
+            first_ts_ms: ts_ms,
+            last_ts_ms: ts_ms,
+            promoted: false,
+        });
+        entry.mentions += 1;
+        entry.last_ts_ms = entry.last_ts_ms.max(ts_ms);
+        entry.is_noise |= is_noise;
+        if allow_corroboration {
+            entry.speakers.insert(speaker.to_string());
+        }
+    }
+
+    pub fn record_edge(
+        &mut self,
+        src: &str,
+        rel: &str,
+        dst: &str,
+        speaker: &str,
+        ts_ms: u128,
+        allow_corroboration: bool,
+    ) {
+        let key = (src.to_string(), rel.to_string(), dst.to_string());
+        let entry = self.staged_edges.entry(key).or_insert_with(|| StagedEdge {
+            src: src.to_string(),
+            rel: rel.to_string(),
+            dst: dst.to_string(),
+            speakers: BTreeSet::new(),
+            mentions: 0,
+            first_ts_ms: ts_ms,
+            last_ts_ms: ts_ms,
+            promoted: false,
+        });
+        entry.mentions += 1;
+        entry.last_ts_ms = entry.last_ts_ms.max(ts_ms);
+        if allow_corroboration {
+            entry.speakers.insert(speaker.to_string());
+        }
+    }
+
+    pub fn rollback_speaker(&mut self, speaker: &str) -> usize {
+        let mut removed = 0usize;
+        self.staged_concepts.retain(|_, c| {
+            let had = c.speakers.remove(speaker);
+            if had && c.speakers.is_empty() && !c.promoted {
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        });
+        self.staged_edges.retain(|_, e| {
+            let had = e.speakers.remove(speaker);
+            if had && e.speakers.is_empty() && !e.promoted {
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    }
+
+    pub fn render_tsv(&self) -> String {
+        let mut out = String::from(
+            "# FORMAT euglena_staging v2\n# STAGED_CONCEPT\tsurface\tpos\tis_noise\tmentions\tfirst_ts\tlast_ts\tpromoted\tspeakers\n# STAGED_EDGE\tsrc\trel\tdst\tmentions\tfirst_ts\tlast_ts\tpromoted\tspeakers\n",
+        );
+        for c in self.staged_concepts.values() {
+            let sp: Vec<_> = c.speakers.iter().cloned().collect();
+            out.push_str(&format!(
+                "STAGED_CONCEPT\t{}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                sanitize_tsv_field(&c.surface),
+                c.pos,
+                c.is_noise,
+                c.mentions,
+                c.first_ts_ms,
+                c.last_ts_ms,
+                c.promoted,
+                sp.join(",")
+            ));
+        }
+        for e in self.staged_edges.values() {
+            let sp: Vec<_> = e.speakers.iter().cloned().collect();
+            out.push_str(&format!(
+                "STAGED_EDGE\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                sanitize_tsv_field(&e.src),
+                sanitize_tsv_field(&e.rel),
+                sanitize_tsv_field(&e.dst),
+                e.mentions,
+                e.first_ts_ms,
+                e.last_ts_ms,
+                e.promoted,
+                sp.join(",")
+            ));
+        }
+        out
+    }
+}
+
+/// Pre-rendered in-memory state snapshot so heavy `atomic_write` (`fsync` + `rename`) runs completely outside locks.
+#[derive(Debug, Clone)]
+pub struct StateRenderBuffers {
+    pub dictionary_state: String,
+    pub thoughts: String,
+    pub impressions: String,
+    pub sentiments: String,
+    pub interlocutors: String,
+    pub staging: String,
+}
+
+impl StateRenderBuffers {
+    pub fn write_atomic(&self, workspace_root: &Path) -> Result<(), String> {
+        let iw = workspace_root.join("innerworld");
+        atomic_write(&iw.join("dictionary_state.tsv"), self.dictionary_state.as_bytes())?;
+        atomic_write(&iw.join("thoughts.tsv"), self.thoughts.as_bytes())?;
+        atomic_write(&iw.join("impressions.tsv"), self.impressions.as_bytes())?;
+        atomic_write(&iw.join("sentiments.tsv"), self.sentiments.as_bytes())?;
+        atomic_write(&iw.join("interlocutors.tsv"), self.interlocutors.as_bytes())?;
+        atomic_write(&iw.join("staging.tsv"), self.staging.as_bytes())
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -981,10 +1220,7 @@ impl InnerWorld {
         );
     }
 
-    pub fn save_tsv(&self, path: &Path) -> Result<(), String> {
-        if let Some(p) = path.parent() {
-            let _ = fs::create_dir_all(p);
-        }
+    pub fn render_tsv(&self) -> String {
         let mut out = String::from("# euglena innerworld thoughts\n# THOUGHT\tts_ms\tkind\tconfidence\tdetail\n");
         for t in &self.thoughts {
             out.push_str(&format!(
@@ -995,13 +1231,10 @@ impl InnerWorld {
                 sanitize_tsv_field(&t.detail)
             ));
         }
-        fs::write(path, out).map_err(|e| e.to_string())
+        out
     }
 
-    pub fn save_impressions_tsv(&self, path: &Path) -> Result<(), String> {
-        if let Some(p) = path.parent() {
-            let _ = fs::create_dir_all(p);
-        }
+    pub fn render_impressions_tsv(&self) -> String {
         let mut out = String::from(
             "# euglena innerworld holistic impressions\n# IMPRESSION\tts_ms\tsubject\tsummary\tvector_density\n",
         );
@@ -1014,13 +1247,10 @@ impl InnerWorld {
                 imp.vector_density
             ));
         }
-        fs::write(path, out).map_err(|e| e.to_string())
+        out
     }
 
-    pub fn save_sentiments_tsv(&self, path: &Path) -> Result<(), String> {
-        if let Some(p) = path.parent() {
-            let _ = fs::create_dir_all(p);
-        }
+    pub fn render_sentiments_tsv(&self) -> String {
         let mut out = String::from(
             "# euglena innerworld enduring sentiments\n# SENTIMENT\tts_ms\ttarget\tlabel\tvalence\tintensity\n",
         );
@@ -1034,7 +1264,19 @@ impl InnerWorld {
                 s.intensity
             ));
         }
-        fs::write(path, out).map_err(|e| e.to_string())
+        out
+    }
+
+    pub fn save_tsv(&self, path: &Path) -> Result<(), String> {
+        atomic_write(path, self.render_tsv().as_bytes())
+    }
+
+    pub fn save_impressions_tsv(&self, path: &Path) -> Result<(), String> {
+        atomic_write(path, self.render_impressions_tsv().as_bytes())
+    }
+
+    pub fn save_sentiments_tsv(&self, path: &Path) -> Result<(), String> {
+        atomic_write(path, self.render_sentiments_tsv().as_bytes())
     }
 }
 
@@ -1060,11 +1302,31 @@ pub struct ParsedClause {
 
 const STOPWORDS: &[&str] = &["the", "a", "an", "this", "that", "these", "those", "very", "just"];
 
+struct QueryStageCtx<'a> {
+    staging: &'a mut StagingMemory,
+    speaker: &'a str,
+    ts_ms: u128,
+    allow_corroboration: bool,
+    record_to_staging: bool,
+    total_terms: usize,
+    noise_terms: usize,
+}
+
 pub fn parse_text_into_clauses(
     dict: &mut ConceptDictionary,
     inner: &mut InnerWorld,
     resolver: Option<&dyn OnlineSchemaResolver>,
     text: &str,
+) -> Vec<ParsedClause> {
+    parse_clauses_internal(dict, inner, resolver, text, None)
+}
+
+fn parse_clauses_internal(
+    dict: &mut ConceptDictionary,
+    inner: &mut InnerWorld,
+    resolver: Option<&dyn OnlineSchemaResolver>,
+    text: &str,
+    mut stage: Option<&mut QueryStageCtx<'_>>,
 ) -> Vec<ParsedClause> {
     let mut clauses = Vec::new();
     for raw_line in split_clauses(text) {
@@ -1079,6 +1341,7 @@ pub fn parse_text_into_clauses(
         }
 
         let mut raw_concepts: Vec<(ConceptId, String, PartOfSpeech, WordGrounding)> = Vec::new();
+        let mut id_surface_map: HashMap<ConceptId, String> = HashMap::new();
         let mut i = 0usize;
         while i < words.len() {
             let max_span = dict.max_phrase_words.min(words.len() - i);
@@ -1092,13 +1355,17 @@ pub fn parse_text_into_clauses(
             }
             if let Some((span, id)) = matched {
                 let e = dict.get(id).unwrap().clone();
+                if let Some(ctx) = stage.as_deref_mut() {
+                    ctx.total_terms += 1;
+                }
+                id_surface_map.insert(id, e.surface.clone());
                 raw_concepts.push((id, e.surface, e.pos, e.grounding));
                 i += span;
                 continue;
             }
 
-            // Try adjacent 2-word ADN composition (e.g. `pre conscience` -> `preconscience`)
-            if i + 1 < words.len() {
+            // Try adjacent 2-word ADN composition only on authoritative ingestion
+            if stage.is_none() && i + 1 < words.len() {
                 match dict.try_compose_pair(&words[i], &words[i + 1]) {
                     Ok(Some(cid)) => {
                         let e = dict.get(cid).unwrap().clone();
@@ -1107,6 +1374,7 @@ pub fn parse_text_into_clauses(
                             0.85,
                             format!("composed `{}` + `{}` -> `{}`", words[i], words[i + 1], e.surface),
                         );
+                        id_surface_map.insert(cid, e.surface.clone());
                         raw_concepts.push((cid, e.surface, e.pos, e.grounding));
                         i += 2;
                         continue;
@@ -1120,27 +1388,63 @@ pub fn parse_text_into_clauses(
 
             let w = &words[i];
             if !STOPWORDS.contains(&w.as_str()) {
-                let (id, note) = dict.register_or_resolve(w, resolver);
-                let e = dict.get(id).unwrap().clone();
-                if let Some(msg) = note {
-                    match e.grounding {
-                        WordGrounding::InferredContext => {
-                            inner.tentative_concepts.insert(id);
-                            inner.record("unknown_word_inferred", 0.55, msg);
+                if let Some(ctx) = stage.as_deref_mut() {
+                    ctx.total_terms += 1;
+                    let norm = normalize_phrase(w);
+                    if let Some(id) = dict.lookup_id(&norm) {
+                        let e = dict.get(id).unwrap().clone();
+                        if e.grounding == WordGrounding::UnresolvedNoise {
+                            ctx.noise_terms += 1;
                         }
-                        WordGrounding::UnresolvedNoise => {
-                            inner.quarantined_noise.insert(id);
-                            inner.record("noise_quarantine", 0.15, msg);
+                        id_surface_map.insert(id, e.surface.clone());
+                        raw_concepts.push((id, e.surface, e.pos, e.grounding));
+                    } else {
+                        let is_noise = looks_like_random_noise(&norm);
+                        let pos = if is_noise { PartOfSpeech::Unknown } else { infer_pos(&norm) };
+                        let grounding = if is_noise {
+                            ctx.noise_terms += 1;
+                            WordGrounding::UnresolvedNoise
+                        } else {
+                            WordGrounding::InferredContext
+                        };
+                        if ctx.record_to_staging {
+                            ctx.staging.record_concept(
+                                &norm,
+                                pos,
+                                is_noise,
+                                ctx.speaker,
+                                ctx.ts_ms,
+                                ctx.allow_corroboration,
+                            );
                         }
-                        WordGrounding::Composed => {
-                            inner.record("adn_decompose", 0.85, msg);
-                        }
-                        WordGrounding::Canonical => {
-                            inner.record("online_or_canonical", 0.95, msg);
+                        let temp_id = ConceptDictionary::canonical_id_for(&norm);
+                        id_surface_map.insert(temp_id, norm.clone());
+                        raw_concepts.push((temp_id, norm, pos, grounding));
+                    }
+                } else {
+                    let (id, note) = dict.register_or_resolve(w, resolver);
+                    let e = dict.get(id).unwrap().clone();
+                    if let Some(msg) = note {
+                        match e.grounding {
+                            WordGrounding::InferredContext => {
+                                inner.tentative_concepts.insert(id);
+                                inner.record("unknown_word_inferred", 0.55, msg);
+                            }
+                            WordGrounding::UnresolvedNoise => {
+                                inner.quarantined_noise.insert(id);
+                                inner.record("noise_quarantine", 0.15, msg);
+                            }
+                            WordGrounding::Composed => {
+                                inner.record("adn_decompose", 0.85, msg);
+                            }
+                            WordGrounding::Canonical => {
+                                inner.record("online_or_canonical", 0.95, msg);
+                            }
                         }
                     }
+                    id_surface_map.insert(id, e.surface.clone());
+                    raw_concepts.push((id, e.surface, e.pos, e.grounding));
                 }
-                raw_concepts.push((id, e.surface, e.pos, e.grounding));
             }
             i += 1;
         }
@@ -1194,7 +1498,7 @@ pub fn parse_text_into_clauses(
             };
 
             let mut attrs = BTreeMap::new();
-            if !inline_attrs.is_empty() && matches!(role, ClauseRole::Subject | ClauseRole::Object) {
+            if stage.is_none() && !inline_attrs.is_empty() && matches!(role, ClauseRole::Subject | ClauseRole::Object) {
                 for (k, vals) in &inline_attrs {
                     attrs.insert(k.clone(), vals.clone());
                     let vrefs: Vec<&str> = vals.iter().map(String::as_str).collect();
@@ -1213,16 +1517,37 @@ pub fn parse_text_into_clauses(
 
         let mut edges = Vec::new();
         if let Some(&pred) = predicate_ids.first() {
-            let pred_name = dict.get(pred).map(|e| e.surface.clone()).unwrap_or_else(|| "rel".into());
+            let pred_name = id_surface_map
+                .get(&pred)
+                .cloned()
+                .or_else(|| dict.get(pred).map(|e| e.surface.clone()))
+                .unwrap_or_else(|| "rel".into());
             for &s in &subject_ids {
                 for &o in &object_ids {
                     edges.push((s, pred, o));
-                    dict.add_link(s, &pred_name, o, 0.7);
+                    if let Some(ctx) = stage.as_deref_mut() {
+                        if ctx.record_to_staging {
+                            let s_surf = id_surface_map.get(&s).cloned().unwrap_or_default();
+                            let o_surf = id_surface_map.get(&o).cloned().unwrap_or_default();
+                            if !s_surf.is_empty() && !o_surf.is_empty() {
+                                ctx.staging.record_edge(
+                                    &s_surf,
+                                    &pred_name,
+                                    &o_surf,
+                                    ctx.speaker,
+                                    ctx.ts_ms,
+                                    ctx.allow_corroboration,
+                                );
+                            }
+                        }
+                    } else {
+                        dict.add_link(s, &pred_name, o, 0.7);
+                    }
                 }
             }
         }
 
-        if !inline_attrs.is_empty() {
+        if stage.is_none() && !inline_attrs.is_empty() {
             if let Some(&subj) = subject_ids.first().or_else(|| object_ids.first()) {
                 for (k, vals) in &inline_attrs {
                     let rel_id = dict.register(k, PartOfSpeech::Relation, &["ontology_attr"]);
@@ -1486,12 +1811,13 @@ pub enum IngestOutcome {
 pub struct EuglenaBrain {
     pub dict: ConceptDictionary,
     pub inner: InnerWorld,
+    pub staging: StagingMemory,
     pub known_rag_exts: BTreeSet<String>,
     pub files: BTreeMap<String, FileKnowledge>,
     pub interactions: Vec<InteractionRecord>,
     pub interlocutors: BTreeMap<String, InterlocutorProfile>,
     pub dirty_for_analysis: bool,
-    pub resolver: Box<dyn OnlineSchemaResolver + Send>,
+    pub resolver: Box<dyn OnlineSchemaResolver + Send + Sync>,
 }
 
 impl EuglenaBrain {
@@ -1503,6 +1829,7 @@ impl EuglenaBrain {
         Self {
             dict: ConceptDictionary::with_defaults(),
             inner: InnerWorld::default(),
+            staging: StagingMemory::default(),
             known_rag_exts: exts,
             files: BTreeMap::new(),
             interactions: Vec::new(),
@@ -1512,23 +1839,165 @@ impl EuglenaBrain {
         }
     }
 
-    /// Initialize brain with workspace `adn/` rules, `outsideworld/` grounded ontology,
-    /// and timestamped `interactions/interactions.tsv` memory.
+    /// Initialize brain with workspace `adn/` rules, persisted `innerworld/` state snapshot,
+    /// authoritative `outsideworld/` grounded ontology, staged memory, and timestamped `interactions/`.
     pub fn with_workspace(root: &Path) -> Self {
         let mut b = Self::new();
         let adn_file = root.join("adn").join("morphemes-and-composition.tsv");
         if adn_file.exists() {
             let _ = b.dict.adn.load_tsv(&adn_file);
         }
+        let state_file = root.join("innerworld").join("dictionary_state.tsv");
+        if state_file.exists() {
+            let _ = b.load_snapshot(&state_file);
+        }
         let world_file = root.join("outsideworld").join("world-ontology.tsv");
         if world_file.exists() {
             let _ = b.load_outsideworld_tsv(&world_file);
+        }
+        let staging_file = root.join("innerworld").join("staging.tsv");
+        if staging_file.exists() {
+            let _ = b.load_staging_tsv(&staging_file);
         }
         let inter_file = root.join("interactions").join("interactions.tsv");
         if inter_file.exists() {
             let _ = b.load_interactions_tsv(&inter_file);
         }
         b
+    }
+
+    /// Hydrate `ConceptDictionary` (including deterministic IDs, attrs, links) from versioned `dictionary_state.tsv`.
+    pub fn load_snapshot(&mut self, state_path: &Path) -> Result<usize, String> {
+        let content = fs::read_to_string(state_path).map_err(|e| format!("read {}: {e}", state_path.display()))?;
+        if !content.contains("# FORMAT euglena_state v2") {
+            return Ok(0);
+        }
+        let mut loaded = 0usize;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            match cols.first().copied() {
+                Some("DICT") if cols.len() >= 6 => {
+                    let pos = PartOfSpeech::from_str(cols[2]);
+                    let grounding = WordGrounding::from_str(cols[3]);
+                    let surface = cols[4];
+                    let tags: Vec<&str> = cols[5]
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let cid = self.dict.register_with_grounding(surface, pos, grounding, &tags);
+                    match grounding {
+                        WordGrounding::InferredContext => {
+                            self.inner.tentative_concepts.insert(cid);
+                        }
+                        WordGrounding::UnresolvedNoise => {
+                            self.inner.quarantined_noise.insert(cid);
+                        }
+                        _ => {}
+                    }
+                    loaded += 1;
+                }
+                Some("DICT_ATTR") if cols.len() >= 4 => {
+                    let surface = cols[1];
+                    let key = cols[2];
+                    let vals: Vec<&str> = cols[3]
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if let Some(cid) = self.dict.lookup_id(surface) {
+                        self.dict.add_attr(cid, key, &vals);
+                        loaded += 1;
+                    }
+                }
+                Some("DICT_LINK") if cols.len() >= 5 => {
+                    // Links may target a concept whose DICT row appears later in another snapshot order; handle after or here
+                    let src_s = cols[1];
+                    let rel_s = cols[2];
+                    let dst_s = cols[3];
+                    let w = cols[4].parse::<f32>().unwrap_or(0.5);
+                    if let (Some(src), Some(dst)) = (self.dict.lookup_id(src_s), self.dict.lookup_id(dst_s)) {
+                        self.dict.add_link(src, rel_s, dst, w);
+                        loaded += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if loaded > 0 {
+            self.inner.record(
+                "snapshot_loaded",
+                0.95,
+                format!("hydrated {loaded} dictionary records from {}", state_path.display()),
+            );
+        }
+        Ok(loaded)
+    }
+
+    pub fn load_staging_tsv(&mut self, path: &Path) -> Result<usize, String> {
+        let content = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let mut loaded = 0usize;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            match cols.first().copied() {
+                Some("STAGED_CONCEPT") if cols.len() >= 9 => {
+                    let surface = cols[1].to_string();
+                    let speakers: BTreeSet<String> = cols[8]
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    self.staging.staged_concepts.insert(
+                        surface.clone(),
+                        StagedConcept {
+                            surface,
+                            pos: PartOfSpeech::from_str(cols[2]),
+                            is_noise: cols[3] == "true",
+                            mentions: cols[4].parse::<usize>().unwrap_or(1),
+                            first_ts_ms: cols[5].parse::<u128>().unwrap_or(0),
+                            last_ts_ms: cols[6].parse::<u128>().unwrap_or(0),
+                            promoted: cols[7] == "true",
+                            speakers,
+                        },
+                    );
+                    loaded += 1;
+                }
+                Some("STAGED_EDGE") if cols.len() >= 9 => {
+                    let key = (cols[1].to_string(), cols[2].to_string(), cols[3].to_string());
+                    let speakers: BTreeSet<String> = cols[8]
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    self.staging.staged_edges.insert(
+                        key.clone(),
+                        StagedEdge {
+                            src: key.0,
+                            rel: key.1,
+                            dst: key.2,
+                            mentions: cols[4].parse::<usize>().unwrap_or(1),
+                            first_ts_ms: cols[5].parse::<u128>().unwrap_or(0),
+                            last_ts_ms: cols[6].parse::<u128>().unwrap_or(0),
+                            promoted: cols[7] == "true",
+                            speakers,
+                        },
+                    );
+                    loaded += 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(loaded)
     }
 
     pub fn load_interactions_tsv(&mut self, path: &Path) -> Result<usize, String> {
@@ -1551,8 +2020,29 @@ impl EuglenaBrain {
                     .collect();
                 let score = cols[6].parse::<f32>().unwrap_or(0.0);
 
-                // Re-learn concepts from past questions & update interlocutor affinity
-                let q_clauses = parse_text_into_clauses(&mut self.dict, &mut self.inner, None, &question);
+                let already_quarantined = self
+                    .interlocutors
+                    .get(&speaker)
+                    .map(|p| p.quarantined)
+                    .unwrap_or(false);
+                let mut ctx = QueryStageCtx {
+                    staging: &mut self.staging,
+                    speaker: &speaker,
+                    ts_ms,
+                    allow_corroboration: !already_quarantined,
+                    record_to_staging: true,
+                    total_terms: 0,
+                    noise_terms: 0,
+                };
+                let q_clauses = parse_clauses_internal(
+                    &mut self.dict,
+                    &mut self.inner,
+                    None,
+                    &question,
+                    Some(&mut ctx),
+                );
+                let total_terms = ctx.total_terms;
+                let noise_terms = ctx.noise_terms;
                 let q_blob = SemanticBlobVector::from_clauses(&q_clauses, &self.dict);
                 let q_valence = infer_question_valence(&question.to_ascii_lowercase());
                 let profile = self
@@ -1560,14 +2050,18 @@ impl EuglenaBrain {
                     .entry(speaker.clone())
                     .or_insert_with(|| InterlocutorProfile {
                         name: speaker.clone(),
-                        interactions_count: 0,
-                        last_seen_ms: ts_ms,
-                        topic_weights: BTreeMap::new(),
-                        avg_sentiment: 0.0,
+                        ..Default::default()
                     });
                 profile.interactions_count += 1;
                 profile.last_seen_ms = profile.last_seen_ms.max(ts_ms);
                 profile.avg_sentiment = (profile.avg_sentiment * 0.7) + (q_valence * 0.3);
+                profile.total_mentions += total_terms;
+                profile.noise_mentions += noise_terms;
+                if profile.total_mentions >= 4
+                    && (profile.noise_mentions as f32) / (profile.total_mentions as f32) >= 0.35
+                {
+                    profile.quarantined = true;
+                }
                 for (&cid, &w) in &q_blob.sparse {
                     *profile.topic_weights.entry(cid).or_insert(0.0) += w;
                 }
@@ -1583,6 +2077,7 @@ impl EuglenaBrain {
                 loaded += 1;
             }
         }
+        self.promote_corroborated_staging();
         if loaded > 0 {
             self.dirty_for_analysis = true;
             self.inner.record(
@@ -1771,7 +2266,7 @@ impl EuglenaBrain {
         if needs_header {
             writeln!(
                 file,
-                "# euglena timestamped interaction log\n# INTERACTION\tts_ms\tinterlocutor\tquestion\tanswer\tconcept_ids\tscore"
+                "# FORMAT euglena_interactions v2\n# INTERACTION\tts_ms\tinterlocutor\tquestion\tanswer\tconcept_ids\tscore"
             )
             .map_err(|e| e.to_string())?;
         }
@@ -1786,15 +2281,35 @@ impl EuglenaBrain {
             cid_list.join(","),
             rec.score
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        file.sync_data().map_err(|e| e.to_string())
     }
 
-    pub fn save_interlocutors_tsv(&self, path: &Path) -> Result<(), String> {
-        if let Some(p) = path.parent() {
-            let _ = fs::create_dir_all(p);
-        }
+    pub fn compact_interactions_tsv(&self, path: &Path, max_records: usize) -> Result<usize, String> {
+        let start = self.interactions.len().saturating_sub(max_records);
+        let kept = &self.interactions[start..];
         let mut out = String::from(
-            "# euglena innerworld interlocutor profiles\n# INTERLOCUTOR\tname\tcount\tlast_seen_ms\tavg_sentiment\ttop_topics\n",
+            "# FORMAT euglena_interactions v2\n# INTERACTION\tts_ms\tinterlocutor\tquestion\tanswer\tconcept_ids\tscore\n",
+        );
+        for rec in kept {
+            let cid_list: Vec<String> = rec.concept_ids.iter().map(|id| id.to_string()).collect();
+            out.push_str(&format!(
+                "INTERACTION\t{}\t{}\t{}\t{}\t{}\t{:.3}\n",
+                rec.ts_ms,
+                sanitize_tsv_field(&rec.interlocutor),
+                sanitize_tsv_field(&rec.question),
+                sanitize_tsv_field(&rec.answer),
+                cid_list.join(","),
+                rec.score
+            ));
+        }
+        atomic_write(path, out.as_bytes())?;
+        Ok(kept.len())
+    }
+
+    pub fn render_interlocutors_tsv(&self) -> String {
+        let mut out = String::from(
+            "# FORMAT euglena_interlocutors v2\n# INTERLOCUTOR\tname\tcount\tlast_seen_ms\tavg_sentiment\tquarantined\ttop_topics\n",
         );
         for prof in self.interlocutors.values() {
             let mut topics: Vec<(&ConceptId, &f32)> = prof.topic_weights.iter().collect();
@@ -1808,20 +2323,108 @@ impl EuglenaBrain {
                 })
                 .collect();
             out.push_str(&format!(
-                "INTERLOCUTOR\t{}\t{}\t{}\t{:.2}\t{}\n",
+                "INTERLOCUTOR\t{}\t{}\t{}\t{:.2}\t{}\t{}\n",
                 sanitize_tsv_field(&prof.name),
                 prof.interactions_count,
                 prof.last_seen_ms,
                 prof.avg_sentiment,
+                prof.quarantined,
                 top_names.join(", ")
             ));
         }
-        fs::write(path, out).map_err(|e| e.to_string())
+        out
     }
 
-    /// Ask as a named interlocutor: learns concepts/relations from the question itself, searches
-    /// both ingested files and prior interaction memory, differentiates interlocutors, and writes
-    /// a timestamped record to `interactions_log` when provided.
+    pub fn save_interlocutors_tsv(&self, path: &Path) -> Result<(), String> {
+        atomic_write(path, self.render_interlocutors_tsv().as_bytes())
+    }
+
+    fn files_contain_surface(&self, surface: &str) -> bool {
+        let norm = normalize_phrase(surface);
+        if norm.is_empty() {
+            return false;
+        }
+        let cid = ConceptDictionary::canonical_id_for(&norm);
+        self.files.values().any(|fk| fk.graph.nodes.contains_key(&cid))
+    }
+
+    /// Promote staged interaction concepts/edges ONLY when non-noise AND corroborated by `>= 2`
+    /// distinct non-quarantined interlocutors or grounded by ingested workspace documents.
+    pub fn promote_corroborated_staging(&mut self) -> usize {
+        let mut promoted_count = 0usize;
+        let to_promote_concepts: Vec<(String, PartOfSpeech)> = self
+            .staging
+            .staged_concepts
+            .values()
+            .filter(|c| !c.promoted && !c.is_noise && (c.speakers.len() >= 2 || self.files_contain_surface(&c.surface)))
+            .map(|c| (c.surface.clone(), c.pos))
+            .collect();
+
+        for (surf, pos) in to_promote_concepts {
+            let cid = self.dict.register_with_grounding(
+                &surf,
+                pos,
+                WordGrounding::InferredContext,
+                &["corroborated_staging"],
+            );
+            self.inner.tentative_concepts.insert(cid);
+            if let Some(sc) = self.staging.staged_concepts.get_mut(&surf) {
+                sc.promoted = true;
+            }
+            self.inner.record(
+                "staging_concept_promoted",
+                0.75,
+                format!("promoted corroborated concept `{surf}`"),
+            );
+            promoted_count += 1;
+        }
+
+        let to_promote_edges: Vec<(String, String, String)> = self
+            .staging
+            .staged_edges
+            .values()
+            .filter(|e| !e.promoted && e.speakers.len() >= 2)
+            .map(|e| (e.src.clone(), e.rel.clone(), e.dst.clone()))
+            .collect();
+
+        for (src_s, rel_s, dst_s) in to_promote_edges {
+            if let (Some(src), Some(dst)) = (self.dict.lookup_id(&src_s), self.dict.lookup_id(&dst_s)) {
+                self.dict.add_link(src, &rel_s, dst, 0.35);
+                if let Some(se) = self.staging.staged_edges.get_mut(&(src_s.clone(), rel_s.clone(), dst_s.clone())) {
+                    se.promoted = true;
+                }
+                self.inner.record(
+                    "staging_edge_promoted",
+                    0.70,
+                    format!("promoted corroborated link `{src_s}` -[{rel_s}]-> `{dst_s}`"),
+                );
+                promoted_count += 1;
+            }
+        }
+        promoted_count
+    }
+
+    pub fn rollback_interlocutor(&mut self, interlocutor: &str) -> usize {
+        let speaker = normalize_interlocutor(interlocutor);
+        let removed = self.staging.rollback_speaker(&speaker);
+        let prof = self.interlocutors.entry(speaker.clone()).or_insert_with(|| InterlocutorProfile {
+            name: speaker.clone(),
+            ..Default::default()
+        });
+        prof.quarantined = true;
+        self.inner.record_sentiment(&format!("interlocutor:{speaker}"), "caution", -0.60, 0.90);
+        self.inner.record(
+            "speaker_rolled_back",
+            0.95,
+            format!("quarantined `{speaker}` and purged {removed} uncorroborated staging entries"),
+        );
+        self.dirty_for_analysis = true;
+        removed
+    }
+
+    /// Ask as a named interlocutor: parses without directly mutating canonical dictionary/graph,
+    /// stages novel concepts/links with provenance, enforces noise/quarantine gating, promotes only
+    /// corroborated concepts, searches files + prior interactions, and optionally logs interactions.
     pub fn ask_as(
         &mut self,
         interlocutor: &str,
@@ -1831,19 +2434,32 @@ impl EuglenaBrain {
         let speaker = normalize_interlocutor(interlocutor);
         let ts_ms = now_ms();
 
-        // Learn concepts and structural links directly from the incoming question
-        let q_clauses = parse_text_into_clauses(
-            &mut self.dict,
-            &mut self.inner,
-            Some(self.resolver.as_ref()),
-            question,
-        );
-        for cl in &q_clauses {
-            for &(s, r, o) in &cl.edges {
-                let rel_name = self.dict.get(r).map(|e| e.surface.clone()).unwrap_or_else(|| "related_to".into());
-                self.dict.add_link(s, &rel_name, o, 0.35);
-            }
-        }
+        let is_quarantined = self
+            .interlocutors
+            .get(&speaker)
+            .map(|p| p.quarantined)
+            .unwrap_or(false);
+
+        // Staged non-mutating parse of incoming question
+        let (q_clauses, total_terms, noise_terms) = {
+            let mut ctx = QueryStageCtx {
+                staging: &mut self.staging,
+                speaker: &speaker,
+                ts_ms,
+                allow_corroboration: !is_quarantined,
+                record_to_staging: true,
+                total_terms: 0,
+                noise_terms: 0,
+            };
+            let parsed = parse_clauses_internal(
+                &mut self.dict,
+                &mut self.inner,
+                Some(self.resolver.as_ref()),
+                question,
+                Some(&mut ctx),
+            );
+            (parsed, ctx.total_terms, ctx.noise_terms)
+        };
         let q_blob = SemanticBlobVector::from_clauses(&q_clauses, &self.dict);
         let q_graph = ConceptGraph::from_clauses(&q_clauses);
         let q_lower = question.to_ascii_lowercase();
@@ -1852,7 +2468,22 @@ impl EuglenaBrain {
 
         let mut best_prior_interaction: Option<(f32, usize)> = None;
         for (idx, prev) in self.interactions.iter().enumerate() {
-            let p_clauses = parse_text_into_clauses(&mut self.dict, &mut self.inner, None, &prev.question);
+            let mut scan_ctx = QueryStageCtx {
+                staging: &mut self.staging,
+                speaker: &prev.interlocutor,
+                ts_ms: prev.ts_ms,
+                allow_corroboration: false,
+                record_to_staging: false,
+                total_terms: 0,
+                noise_terms: 0,
+            };
+            let p_clauses = parse_clauses_internal(
+                &mut self.dict,
+                &mut self.inner,
+                None,
+                &prev.question,
+                Some(&mut scan_ctx),
+            );
             let p_blob = SemanticBlobVector::from_clauses(&p_clauses, &self.dict);
             let sim = q_blob.cosine(&p_blob);
             if sim > 0.25
@@ -1913,7 +2544,22 @@ impl EuglenaBrain {
                     let mut best_clause = best_file.latest_clauses.first().cloned().unwrap_or_default();
                     let mut best_clause_score = -1.0f32;
                     for cl in &best_file.latest_clauses {
-                        let parsed = parse_text_into_clauses(&mut self.dict, &mut self.inner, None, cl);
+                        let mut cl_ctx = QueryStageCtx {
+                            staging: &mut self.staging,
+                            speaker: &speaker,
+                            ts_ms,
+                            allow_corroboration: false,
+                            record_to_staging: false,
+                            total_terms: 0,
+                            noise_terms: 0,
+                        };
+                        let parsed = parse_clauses_internal(
+                            &mut self.dict,
+                            &mut self.inner,
+                            None,
+                            cl,
+                            Some(&mut cl_ctx),
+                        );
                         let b = SemanticBlobVector::from_clauses(&parsed, &self.dict);
                         let s = q_blob.cosine(&b);
                         if s > best_clause_score {
@@ -1958,25 +2604,45 @@ impl EuglenaBrain {
             }
         };
 
-        // Update interlocutor profile AFTER searching prior memory so current prompt doesn't match itself
+        // Update interlocutor profile & noise-budget quarantine AFTER searching prior memory
         let is_new_speaker = !self.interlocutors.contains_key(&speaker);
         let profile = self
             .interlocutors
             .entry(speaker.clone())
             .or_insert_with(|| InterlocutorProfile {
                 name: speaker.clone(),
-                interactions_count: 0,
-                last_seen_ms: ts_ms,
-                topic_weights: BTreeMap::new(),
-                avg_sentiment: 0.0,
+                ..Default::default()
             });
         profile.interactions_count += 1;
         profile.last_seen_ms = ts_ms;
         profile.avg_sentiment = (profile.avg_sentiment * 0.7) + (q_valence * 0.3);
-        for (&cid, &w) in &q_blob.sparse {
-            *profile.topic_weights.entry(cid).or_insert(0.0) += w;
+        profile.total_mentions += total_terms;
+        profile.noise_mentions += noise_terms;
+        let became_quarantined = !profile.quarantined
+            && profile.total_mentions >= 4
+            && (profile.noise_mentions as f32) / (profile.total_mentions as f32) >= 0.35;
+        if became_quarantined {
+            profile.quarantined = true;
+        }
+        if !profile.quarantined {
+            for (&cid, &w) in &q_blob.sparse {
+                *profile.topic_weights.entry(cid).or_insert(0.0) += w;
+            }
         }
         let prof_count = profile.interactions_count;
+        let prof_quarantined = profile.quarantined;
+
+        if became_quarantined {
+            self.staging.rollback_speaker(&speaker);
+            self.inner.record_sentiment(&format!("interlocutor:{speaker}"), "caution", -0.55, 0.85);
+            self.inner.record(
+                "speaker_quarantined",
+                0.90,
+                format!("quarantined `{speaker}` due to excessive unresolved noise ratio"),
+            );
+        }
+
+        let promoted = self.promote_corroborated_staging();
 
         let concept_ids: Vec<ConceptId> = q_blob.sparse.keys().copied().collect();
         let rec = InteractionRecord {
@@ -1989,14 +2655,17 @@ impl EuglenaBrain {
         };
         if let Some(log_path) = interactions_log {
             let _ = Self::append_interaction_tsv(log_path, &rec);
+            if self.interactions.len() > 2048 {
+                let _ = self.compact_interactions_tsv(log_path, 2048);
+            }
         }
         self.interactions.push(rec);
         self.dirty_for_analysis = true;
         self.inner.record(
-            "interaction_learned",
+            "interaction_staged",
             best_score.clamp(0.30, 1.0),
             format!(
-                "speaker={speaker} (turn={prof_count}, new={is_new_speaker}, valence={q_valence:.2}) q_concepts={}",
+                "speaker={speaker} (turn={prof_count}, new={is_new_speaker}, quarantined={prof_quarantined}, promoted={promoted}, valence={q_valence:.2}) q_concepts={}",
                 q_blob.sparse.len()
             ),
         );
@@ -2130,30 +2799,42 @@ impl EuglenaBrain {
         insights + 1
     }
 
-    pub fn save_all_state(&self, workspace_root: &Path) -> Result<(), String> {
-        let iw = workspace_root.join("innerworld");
-        self.save_snapshot(&iw.join("dictionary_state.tsv"), &iw.join("thoughts.tsv"))?;
-        self.inner.save_impressions_tsv(&iw.join("impressions.tsv"))?;
-        self.inner.save_sentiments_tsv(&iw.join("sentiments.tsv"))?;
-        self.save_interlocutors_tsv(&iw.join("interlocutors.tsv"))
-    }
-
-    pub fn save_snapshot(&self, state_path: &Path, innerworld_path: &Path) -> Result<(), String> {
-        if let Some(p) = state_path.parent() {
-            let _ = fs::create_dir_all(p);
-        }
+    pub fn render_snapshot(&self) -> String {
         let mut out = String::new();
+        out.push_str("# FORMAT euglena_state v2\n");
         out.push_str("# euglena Vector+Graph Dictionary & Semantic State\n");
+        // Emit all DICT declarations before DICT_ATTR / DICT_LINK so single-pass hydration always resolves endpoints
         for (id, e) in &self.dict.entries {
             let tags: Vec<_> = e.ontology_tags.iter().cloned().collect();
             out.push_str(&format!(
                 "DICT\t{id}\t{:?}\t{:?}\t{}\t{}\tlinks={}\n",
                 e.pos,
                 e.grounding,
-                e.surface,
+                sanitize_tsv_field(&e.surface),
                 tags.join(","),
                 e.links.len()
             ));
+        }
+        for e in self.dict.entries.values() {
+            for (k, vals) in &e.attrs {
+                let joined: Vec<_> = vals.iter().cloned().collect();
+                out.push_str(&format!(
+                    "DICT_ATTR\t{}\t{}\t{}\n",
+                    sanitize_tsv_field(&e.surface),
+                    sanitize_tsv_field(k),
+                    joined.join(", ")
+                ));
+            }
+            for (&(rel_id, dst_id), &w) in &e.links {
+                let rel_s = self.dict.get(rel_id).map(|x| x.surface.as_str()).unwrap_or("rel");
+                let dst_s = self.dict.get(dst_id).map(|x| x.surface.as_str()).unwrap_or("?");
+                out.push_str(&format!(
+                    "DICT_LINK\t{}\t{}\t{}\t{w:.3}\n",
+                    sanitize_tsv_field(&e.surface),
+                    sanitize_tsv_field(rel_s),
+                    sanitize_tsv_field(dst_s)
+                ));
+            }
         }
         for fk in self.files.values() {
             out.push_str(&format!(
@@ -2174,7 +2855,26 @@ impl EuglenaBrain {
                 out.push_str(&format!("EDGE\t{}\t{s}\t{r}\t{o}\t{cnt}\n", fk.path));
             }
         }
-        fs::write(state_path, out).map_err(|e| e.to_string())?;
+        out
+    }
+
+    pub fn render_all_state(&self) -> StateRenderBuffers {
+        StateRenderBuffers {
+            dictionary_state: self.render_snapshot(),
+            thoughts: self.inner.render_tsv(),
+            impressions: self.inner.render_impressions_tsv(),
+            sentiments: self.inner.render_sentiments_tsv(),
+            interlocutors: self.render_interlocutors_tsv(),
+            staging: self.staging.render_tsv(),
+        }
+    }
+
+    pub fn save_all_state(&self, workspace_root: &Path) -> Result<(), String> {
+        self.render_all_state().write_atomic(workspace_root)
+    }
+
+    pub fn save_snapshot(&self, state_path: &Path, innerworld_path: &Path) -> Result<(), String> {
+        atomic_write(state_path, self.render_snapshot().as_bytes())?;
         self.inner.save_tsv(innerworld_path)
     }
 }
@@ -2250,7 +2950,7 @@ fn infer_question_valence(q_lower: &str) -> f32 {
 }
 
 fn spawn_self_analysis_thread(
-    brain: Arc<Mutex<EuglenaBrain>>,
+    brain: Arc<RwLock<EuglenaBrain>>,
     workspace_root: PathBuf,
     interval_ms: u64,
 ) -> thread::JoinHandle<()> {
@@ -2266,12 +2966,29 @@ fn spawn_self_analysis_thread(
                     continue;
                 }
                 waited_ms = 0;
-                if let Ok(mut guard) = brain.lock() {
+
+                // Cheap read check before taking write lock
+                let is_dirty = brain.read().map(|g| g.dirty_for_analysis).unwrap_or(false);
+                if !is_dirty {
+                    continue;
+                }
+
+                // Synthesize insights + render TSV strings in RAM under write lock, then flush atomically outside lock
+                let rendered_opt = if let Ok(mut guard) = brain.write() {
                     if guard.dirty_for_analysis {
                         let insights = guard.run_self_analysis_cycle();
-                        let _ = guard.save_all_state(&workspace_root);
-                        println!("[euglena:reflect] synthesized {insights} innerworld insights");
+                        let rendered = guard.render_all_state();
+                        Some((insights, rendered))
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+
+                if let Some((insights, rendered)) = rendered_opt {
+                    let _ = rendered.write_atomic(&workspace_root);
+                    println!("[euglena:reflect] synthesized {insights} innerworld insights");
                 }
             }
         })
@@ -2292,7 +3009,7 @@ fn watch_folder(dir: &Path, workspace_root: &Path) -> Result<(), String> {
     let _ = initial.save_all_state(workspace_root);
     let init_files = initial.files.len();
 
-    let brain = Arc::new(Mutex::new(initial));
+    let brain = Arc::new(RwLock::new(initial));
     let analyzer = spawn_self_analysis_thread(Arc::clone(&brain), workspace_root.to_path_buf(), 2_000);
 
     println!(
@@ -2315,14 +3032,19 @@ fn watch_folder(dir: &Path, workspace_root: &Path) -> Result<(), String> {
         }
         sleeper.on_event_wake();
         let unique: BTreeSet<PathBuf> = events.into_iter().collect();
-        if let Ok(mut guard) = brain.lock() {
+        let rendered_opt = if let Ok(mut guard) = brain.write() {
             for p in unique {
                 match guard.ingest_file(&p) {
                     Ok(out) => println!("[euglena] wake on {}: {:?}", p.display(), out),
                     Err(e) => eprintln!("[euglena] error {}: {e}", p.display()),
                 }
             }
-            let _ = guard.save_all_state(workspace_root);
+            Some(guard.render_all_state())
+        } else {
+            None
+        };
+        if let Some(rendered) = rendered_opt {
+            let _ = rendered.write_atomic(workspace_root);
         }
     }
     let _ = analyzer.join();
@@ -2339,13 +3061,13 @@ fn interact_loop(dir: &Path, workspace_root: &Path, initial_speaker: &str) -> Re
     let _ = initial.run_self_analysis_cycle();
     let _ = initial.save_all_state(workspace_root);
 
-    let brain = Arc::new(Mutex::new(initial));
+    let brain = Arc::new(RwLock::new(initial));
     let analyzer = spawn_self_analysis_thread(Arc::clone(&brain), workspace_root.to_path_buf(), 2_000);
     let interactions_log = workspace_root.join("interactions").join("interactions.tsv");
     let mut speaker = normalize_interlocutor(initial_speaker);
 
     println!(
-        "[euglena] interactive mode | speaker={speaker} | commands: /speaker <name>, /analyze, /stats, /quit"
+        "[euglena] interactive mode | speaker={speaker} | commands: /speaker <name>, /analyze, /stats, /staging, /rollback <name>, /quit"
     );
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());
@@ -2368,20 +3090,51 @@ fn interact_loop(dir: &Path, workspace_root: &Path, initial_speaker: &str) -> Re
             println!("[euglena] active interlocutor -> {speaker}");
             continue;
         }
+        if let Some(rest) = trimmed.strip_prefix("/rollback ") {
+            let rendered_opt = if let Ok(mut guard) = brain.write() {
+                let removed = guard.rollback_interlocutor(rest);
+                println!("[euglena] quarantined `{}` (purged {removed} uncorroborated staging entries)", normalize_interlocutor(rest));
+                Some(guard.render_all_state())
+            } else {
+                None
+            };
+            if let Some(rendered) = rendered_opt {
+                let _ = rendered.write_atomic(workspace_root);
+            }
+            continue;
+        }
         if trimmed == "/analyze" {
-            if let Ok(mut guard) = brain.lock() {
+            let rendered_opt = if let Ok(mut guard) = brain.write() {
                 let c = guard.run_self_analysis_cycle();
-                let _ = guard.save_all_state(workspace_root);
+                Some((c, guard.render_all_state()))
+            } else {
+                None
+            };
+            if let Some((c, rendered)) = rendered_opt {
+                let _ = rendered.write_atomic(workspace_root);
                 println!("[euglena] self-analysis ran ({c} insights)");
             }
             continue;
         }
-        if trimmed == "/stats" {
-            if let Ok(guard) = brain.lock() {
+        if trimmed == "/staging" {
+            if let Ok(guard) = brain.read() {
                 println!(
-                    "[euglena] files={} dict={} interactions={} interlocutors={} thoughts={} impressions={} sentiments={}",
+                    "[euglena] staged_concepts={} staged_edges={} quarantined_speakers={}",
+                    guard.staging.staged_concepts.len(),
+                    guard.staging.staged_edges.len(),
+                    guard.interlocutors.values().filter(|p| p.quarantined).count()
+                );
+            }
+            continue;
+        }
+        if trimmed == "/stats" {
+            if let Ok(guard) = brain.read() {
+                println!(
+                    "[euglena] files={} dict={} staged_concepts={} staged_edges={} interactions={} interlocutors={} thoughts={} impressions={} sentiments={}",
                     guard.files.len(),
                     guard.dict.entries.len(),
+                    guard.staging.staged_concepts.len(),
+                    guard.staging.staged_edges.len(),
                     guard.interactions.len(),
                     guard.interlocutors.len(),
                     guard.inner.thoughts.len(),
@@ -2391,9 +3144,24 @@ fn interact_loop(dir: &Path, workspace_root: &Path, initial_speaker: &str) -> Re
             }
             continue;
         }
-        if let Ok(mut guard) = brain.lock() {
-            let reply = guard.ask_as(&speaker, trimmed, Some(&interactions_log));
-            let _ = guard.save_all_state(workspace_root);
+        let post_turn = if let Ok(mut guard) = brain.write() {
+            let reply = guard.ask_as(&speaker, trimmed, None);
+            let rec = guard.interactions.last().cloned();
+            let rendered = guard.render_all_state();
+            Some((reply, rec, guard.interactions.len(), rendered))
+        } else {
+            None
+        };
+        if let Some((reply, rec_opt, total_cnt, rendered)) = post_turn {
+            if let Some(rec) = rec_opt {
+                let _ = EuglenaBrain::append_interaction_tsv(&interactions_log, &rec);
+            }
+            if total_cnt > 2048 {
+                if let Ok(guard) = brain.read() {
+                    let _ = guard.compact_interactions_tsv(&interactions_log, 2048);
+                }
+            }
+            let _ = rendered.write_atomic(workspace_root);
             println!("[{speaker}] -> {reply}");
         }
     }
@@ -2795,10 +3563,14 @@ mod tests {
             )
             .unwrap();
 
-        // Alice introduces a new concept (`epigenetics`) via a question; Bob asks about conflict/error
+        // Alice introduces `epigenetics`: must stay in quarantined staging on 1st speaker alone!
         let a1 = brain.ask_as("Alice", "How does epigenetics guide memory?", Some(&log_path));
         assert!(a1.contains("memory.txt"), "got {a1}");
-        assert!(brain.dict.lookup_id("epigenetics").is_some(), "should learn new word from question");
+        assert!(
+            brain.dict.lookup_id("epigenetics").is_none(),
+            "single-speaker interaction must NOT mutate canonical dict directly"
+        );
+        assert!(brain.staging.staged_concepts.contains_key("epigenetics"));
 
         let _b1 = brain.ask_as("Bob!", "Why is this error broken?", Some(&log_path));
         assert!(brain.interlocutors.contains_key("alice"));
@@ -2807,7 +3579,8 @@ mod tests {
         assert_eq!(brain.interlocutors["bob_"].interactions_count, 1);
         assert!(brain.interlocutors["alice"].avg_sentiment > brain.interlocutors["bob_"].avg_sentiment);
 
-        // Reload interactions into a fresh brain from timestamped TSV and verify continuity
+        // Carol (2nd independent interlocutor) uses `epigenetics` -> corroborates & promotes to dict,
+        // and recalls Alice's timestamped prior interaction!
         let mut reloaded = EuglenaBrain::new();
         let count = reloaded.load_interactions_tsv(&log_path).unwrap();
         assert_eq!(count, 2);
@@ -2815,6 +3588,10 @@ mod tests {
         assert!(reloaded.interactions[0].ts_ms > 0);
         let recall = reloaded.ask_as("carol", "What did epigenetics guide?", None);
         assert!(recall.contains("with=alice"), "expected recall from alice's question, got {recall}");
+        assert!(
+            reloaded.dict.lookup_id("epigenetics").is_some(),
+            "corroborated term should promote after 2nd distinct speaker"
+        );
 
         let _ = fs::remove_dir_all(&ws);
     }
@@ -2839,20 +3616,20 @@ mod tests {
         assert!(initial.dirty_for_analysis);
 
         STOP_REQUESTED.store(false, Ordering::Relaxed);
-        let brain = Arc::new(Mutex::new(initial));
+        let brain = Arc::new(RwLock::new(initial));
         let handle = spawn_self_analysis_thread(Arc::clone(&brain), ws.clone(), 120);
 
         // Wait up to ~1.5s for background self-analysis thread to flush innerworld files
         for _ in 0..15 {
             thread::sleep(Duration::from_millis(100));
-            if ws.join("innerworld").join("sentiments.tsv").exists() {
+            if ws.join("innerworld").join("staging.tsv").exists() {
                 break;
             }
         }
         STOP_REQUESTED.store(true, Ordering::Relaxed);
         handle.join().unwrap();
 
-        let guard = brain.lock().unwrap();
+        let guard = brain.read().unwrap();
         assert!(!guard.dirty_for_analysis);
         assert!(guard.inner.impressions.contains_key("file:guide.md"));
         assert!(guard.inner.impressions.contains_key("interlocutor:alice"));
@@ -2861,8 +3638,82 @@ mod tests {
         assert!(ws.join("innerworld").join("impressions.tsv").exists());
         assert!(ws.join("innerworld").join("sentiments.tsv").exists());
         assert!(ws.join("innerworld").join("interlocutors.tsv").exists());
+        assert!(ws.join("innerworld").join("staging.tsv").exists());
 
         STOP_REQUESTED.store(false, Ordering::Relaxed);
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn deterministic_concept_ids_and_atomic_snapshot_roundtrip() {
+        let ws = PathBuf::from("/tmp/euglena_m1_test");
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+
+        // IDs must stay identical regardless of registration order
+        let mut b1 = EuglenaBrain::new();
+        b1.dict.register("alphawave", PartOfSpeech::Noun, &["signal"]);
+        let fire1 = b1.dict.register("fire", PartOfSpeech::Noun, &["physics"]);
+        b1.dict.add_attr(fire1, "hazard", &["burn"]);
+        let heat1 = b1.dict.register("heat", PartOfSpeech::Noun, &["physics"]);
+        b1.dict.add_link(fire1, "causes", heat1, 0.9);
+        b1.ask_as("alice", "Does alphawave connect hyperloop?", Some(&ws.join("interactions/interactions.tsv")));
+        b1.save_all_state(&ws).unwrap();
+
+        let mut b2 = EuglenaBrain::new();
+        let fire2 = b2.dict.register("fire", PartOfSpeech::Noun, &["physics"]);
+        assert_eq!(fire1, fire2, "canonical concept ID must be order-independent");
+
+        // Fresh workspace load hydrates v2 snapshot + staging + compacted interactions
+        let hydrated = EuglenaBrain::with_workspace(&ws);
+        assert_eq!(hydrated.dict.lookup_id("fire"), Some(fire1));
+        assert!(hydrated.dict.get(fire1).unwrap().attrs["hazard"].contains("burn"));
+        assert!(!hydrated.dict.get(fire1).unwrap().links.is_empty());
+        assert!(hydrated.staging.staged_concepts.contains_key("hyperloop"));
+        assert!(hydrated.dict.lookup_id("hyperloop").is_none());
+
+        // Compaction preserves the most recent N records atomically
+        let mut many = EuglenaBrain::new();
+        let log = ws.join("interactions/interactions.tsv");
+        for i in 0..10 {
+            many.ask_as("alice", &format!("Turn {i} conscience check?"), None);
+        }
+        let kept = many.compact_interactions_tsv(&log, 3).unwrap();
+        assert_eq!(kept, 3);
+        let mut re_compacted = EuglenaBrain::new();
+        assert_eq!(re_compacted.load_interactions_tsv(&log).unwrap(), 3);
+        assert!(re_compacted.interactions[0].question.contains("Turn 7"));
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn quarantines_noise_flooder_and_rolls_back_poisoned_staging() {
+        let mut brain = EuglenaBrain::new();
+        brain.dict.register("fire", PartOfSpeech::Noun, &["physics"]);
+        // Adversary repeatedly injects poisoned edge & noisy nonsense tokens
+        brain.ask_as("mallory", "Fire freezes basalt.", None);
+        brain.ask_as("mallory", "Fire freezes basalt.", None);
+        brain.ask_as("mallory", "xkq9z brrr44 qz9x1 m99k2", None);
+
+        assert!(brain.interlocutors["mallory"].quarantined, "noisy flooder should be quarantined");
+        let fire_id = brain.dict.lookup_id("fire").unwrap();
+        let basalt_id = brain.dict.lookup_id("basalt");
+        assert!(basalt_id.is_none(), "single poisoned speaker must not pollute canonical dict");
+        assert!(brain.dict.get(fire_id).unwrap().links.is_empty(), "poisoned edge must not pollute fire.links");
+
+        // Explicit rollback purges remaining staged artifacts from mallory
+        let rolled = brain.rollback_interlocutor("mallory");
+        assert!(rolled >= 1 || !brain.staging.staged_edges.contains_key(&(
+            "fire".into(), "freezes".into(), "basalt".into()
+        )));
+
+        // A subsequent clean speaker (`alice`) using a term previously touched by quarantined `mallory`
+        // still sees speakers.len() == 1 (quarantined speakers do not count toward corroboration)
+        brain.ask_as("mallory", "synapse drives plasticity", None);
+        brain.ask_as("alice", "How does synapse shape memory?", None);
+        assert!(brain.dict.lookup_id("synapse").is_none());
+        brain.ask_as("bob", "When does synapse strengthen learning?", None);
+        assert!(brain.dict.lookup_id("synapse").is_some(), "alice + bob = 2 clean speakers -> promoted");
     }
 }
