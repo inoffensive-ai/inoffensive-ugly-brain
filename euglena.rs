@@ -5,16 +5,20 @@
 //!   rustc --edition 2021 -O euglena.rs -o euglena
 //!   rustc --edition 2021 --test euglena.rs -o euglena_test && ./euglena_test
 //!   ./euglena watch <dir> [workspace_root]
+//!   ./euglena interact [dir] [workspace_root] [--speaker <name>]
 //!   ./euglena compare <file_a> <file_b> [workspace_root]
-//!   ./euglena ask <dir> "<question>"
+//!   ./euglena ask <dir> [--speaker <name>] "<question>"
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // ============================================================================
 // 1. Linux `inotify` + `poll` + `SIGINT/SIGTERM` FFI (Zero External Crates)
@@ -163,7 +167,9 @@ fn is_ignored_name(p: &Path) -> bool {
         .and_then(|s| s.to_str())
         .map(|s| s.starts_with('.') || s.ends_with(".tmp") || s.ends_with(".swp"))
         .unwrap_or(false);
-    let inner_output = p.components().any(|c| c.as_os_str() == "innerworld");
+    let inner_output = p
+        .components()
+        .any(|c| c.as_os_str() == "innerworld" || c.as_os_str() == "interactions");
     fname_ignored || inner_output
 }
 
@@ -187,7 +193,7 @@ pub enum FileInterpreter {
     UnsupportedBinary { mime: String },
 }
 
-pub trait OnlineSchemaResolver {
+pub trait OnlineSchemaResolver: Send {
     fn lookup_interpreter(&self, mime_or_ext: &str) -> Option<String>;
     fn lookup_word_semantics(&self, _word: &str) -> Option<(PartOfSpeech, Vec<String>)> {
         None
@@ -887,11 +893,53 @@ pub struct ThoughtRecord {
     pub detail: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct ImpressionRecord {
+    pub ts_ms: u128,
+    pub subject: String,
+    pub summary: String,
+    pub vector_density: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct SentimentRecord {
+    pub ts_ms: u128,
+    pub target: String,
+    pub label: String,
+    pub valence: f32,
+    pub intensity: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct InteractionRecord {
+    pub ts_ms: u128,
+    pub interlocutor: String,
+    pub question: String,
+    pub answer: String,
+    pub concept_ids: Vec<ConceptId>,
+    pub score: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InterlocutorProfile {
+    pub name: String,
+    pub interactions_count: usize,
+    pub last_seen_ms: u128,
+    pub topic_weights: BTreeMap<ConceptId, f32>,
+    pub avg_sentiment: f32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct InnerWorld {
     pub thoughts: Vec<ThoughtRecord>,
+    pub impressions: BTreeMap<String, ImpressionRecord>,
+    pub sentiments: BTreeMap<String, SentimentRecord>,
     pub tentative_concepts: BTreeSet<ConceptId>,
     pub quarantined_noise: BTreeSet<ConceptId>,
+}
+
+fn sanitize_tsv_field(s: &str) -> String {
+    s.replace(['\t', '\n', '\r'], " ")
 }
 
 impl InnerWorld {
@@ -908,6 +956,31 @@ impl InnerWorld {
         }
     }
 
+    pub fn record_impression(&mut self, subject: &str, summary: String, vector_density: f32) {
+        self.impressions.insert(
+            subject.to_string(),
+            ImpressionRecord {
+                ts_ms: now_ms(),
+                subject: subject.to_string(),
+                summary,
+                vector_density,
+            },
+        );
+    }
+
+    pub fn record_sentiment(&mut self, target: &str, label: &str, valence: f32, intensity: f32) {
+        self.sentiments.insert(
+            target.to_string(),
+            SentimentRecord {
+                ts_ms: now_ms(),
+                target: target.to_string(),
+                label: label.to_string(),
+                valence: valence.clamp(-1.0, 1.0),
+                intensity: intensity.clamp(0.0, 1.0),
+            },
+        );
+    }
+
     pub fn save_tsv(&self, path: &Path) -> Result<(), String> {
         if let Some(p) = path.parent() {
             let _ = fs::create_dir_all(p);
@@ -919,7 +992,46 @@ impl InnerWorld {
                 t.ts_ms,
                 t.kind,
                 t.confidence,
-                t.detail.replace('\t', " ").replace('\n', " ")
+                sanitize_tsv_field(&t.detail)
+            ));
+        }
+        fs::write(path, out).map_err(|e| e.to_string())
+    }
+
+    pub fn save_impressions_tsv(&self, path: &Path) -> Result<(), String> {
+        if let Some(p) = path.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        let mut out = String::from(
+            "# euglena innerworld holistic impressions\n# IMPRESSION\tts_ms\tsubject\tsummary\tvector_density\n",
+        );
+        for imp in self.impressions.values() {
+            out.push_str(&format!(
+                "IMPRESSION\t{}\t{}\t{}\t{:.3}\n",
+                imp.ts_ms,
+                sanitize_tsv_field(&imp.subject),
+                sanitize_tsv_field(&imp.summary),
+                imp.vector_density
+            ));
+        }
+        fs::write(path, out).map_err(|e| e.to_string())
+    }
+
+    pub fn save_sentiments_tsv(&self, path: &Path) -> Result<(), String> {
+        if let Some(p) = path.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        let mut out = String::from(
+            "# euglena innerworld enduring sentiments\n# SENTIMENT\tts_ms\ttarget\tlabel\tvalence\tintensity\n",
+        );
+        for s in self.sentiments.values() {
+            out.push_str(&format!(
+                "SENTIMENT\t{}\t{}\t{}\t{:.2}\t{:.2}\n",
+                s.ts_ms,
+                sanitize_tsv_field(&s.target),
+                sanitize_tsv_field(&s.label),
+                s.valence,
+                s.intensity
             ));
         }
         fs::write(path, out).map_err(|e| e.to_string())
@@ -1376,7 +1488,10 @@ pub struct EuglenaBrain {
     pub inner: InnerWorld,
     pub known_rag_exts: BTreeSet<String>,
     pub files: BTreeMap<String, FileKnowledge>,
-    pub resolver: Box<dyn OnlineSchemaResolver>,
+    pub interactions: Vec<InteractionRecord>,
+    pub interlocutors: BTreeMap<String, InterlocutorProfile>,
+    pub dirty_for_analysis: bool,
+    pub resolver: Box<dyn OnlineSchemaResolver + Send>,
 }
 
 impl EuglenaBrain {
@@ -1390,11 +1505,15 @@ impl EuglenaBrain {
             inner: InnerWorld::default(),
             known_rag_exts: exts,
             files: BTreeMap::new(),
+            interactions: Vec::new(),
+            interlocutors: BTreeMap::new(),
+            dirty_for_analysis: false,
             resolver: Box::new(DefaultOnlineResolver),
         }
     }
 
-    /// Initialize brain with workspace `adn/` rules and `outsideworld/` grounded ontology.
+    /// Initialize brain with workspace `adn/` rules, `outsideworld/` grounded ontology,
+    /// and timestamped `interactions/interactions.tsv` memory.
     pub fn with_workspace(root: &Path) -> Self {
         let mut b = Self::new();
         let adn_file = root.join("adn").join("morphemes-and-composition.tsv");
@@ -1405,7 +1524,74 @@ impl EuglenaBrain {
         if world_file.exists() {
             let _ = b.load_outsideworld_tsv(&world_file);
         }
+        let inter_file = root.join("interactions").join("interactions.tsv");
+        if inter_file.exists() {
+            let _ = b.load_interactions_tsv(&inter_file);
+        }
         b
+    }
+
+    pub fn load_interactions_tsv(&mut self, path: &Path) -> Result<usize, String> {
+        let content = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let mut loaded = 0usize;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            if cols.first().copied() == Some("INTERACTION") && cols.len() >= 7 {
+                let ts_ms = cols[1].parse::<u128>().unwrap_or(0);
+                let speaker = normalize_interlocutor(cols[2]);
+                let question = cols[3].to_string();
+                let answer = cols[4].to_string();
+                let cids: Vec<ConceptId> = cols[5]
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<ConceptId>().ok())
+                    .collect();
+                let score = cols[6].parse::<f32>().unwrap_or(0.0);
+
+                // Re-learn concepts from past questions & update interlocutor affinity
+                let q_clauses = parse_text_into_clauses(&mut self.dict, &mut self.inner, None, &question);
+                let q_blob = SemanticBlobVector::from_clauses(&q_clauses, &self.dict);
+                let q_valence = infer_question_valence(&question.to_ascii_lowercase());
+                let profile = self
+                    .interlocutors
+                    .entry(speaker.clone())
+                    .or_insert_with(|| InterlocutorProfile {
+                        name: speaker.clone(),
+                        interactions_count: 0,
+                        last_seen_ms: ts_ms,
+                        topic_weights: BTreeMap::new(),
+                        avg_sentiment: 0.0,
+                    });
+                profile.interactions_count += 1;
+                profile.last_seen_ms = profile.last_seen_ms.max(ts_ms);
+                profile.avg_sentiment = (profile.avg_sentiment * 0.7) + (q_valence * 0.3);
+                for (&cid, &w) in &q_blob.sparse {
+                    *profile.topic_weights.entry(cid).or_insert(0.0) += w;
+                }
+
+                self.interactions.push(InteractionRecord {
+                    ts_ms,
+                    interlocutor: speaker,
+                    question,
+                    answer,
+                    concept_ids: cids,
+                    score,
+                });
+                loaded += 1;
+            }
+        }
+        if loaded > 0 {
+            self.dirty_for_analysis = true;
+            self.inner.record(
+                "interactions_loaded",
+                0.95,
+                format!("replayed {loaded} timestamped interactions from {}", path.display()),
+            );
+        }
+        Ok(loaded)
     }
 
     pub fn load_outsideworld_tsv(&mut self, path: &Path) -> Result<usize, String> {
@@ -1508,6 +1694,7 @@ impl EuglenaBrain {
             prev.graph = new_graph;
             prev.interpreter = interp;
 
+            self.dirty_for_analysis = true;
             self.inner.record(
                 "file_delta",
                 0.95,
@@ -1548,6 +1735,7 @@ impl EuglenaBrain {
                 deltas: vec![initial_delta],
             },
         );
+        self.dirty_for_analysis = true;
         self.inner.record(
             "file_ingested",
             0.95,
@@ -1570,79 +1758,390 @@ impl EuglenaBrain {
         Some((vec_sim, graph_sim, combined >= 0.65))
     }
 
-    pub fn answer(&mut self, question: &str) -> String {
-        if self.files.is_empty() {
-            return "No files ingested yet.".to_string();
+    pub fn append_interaction_tsv(path: &Path, rec: &InteractionRecord) -> Result<(), String> {
+        if let Some(p) = path.parent() {
+            let _ = fs::create_dir_all(p);
         }
-        let q_clauses = parse_text_into_clauses(&mut self.dict, &mut self.inner, None, question);
+        let needs_header = !path.exists() || fs::metadata(path).map(|m| m.len() == 0).unwrap_or(true);
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
+        if needs_header {
+            writeln!(
+                file,
+                "# euglena timestamped interaction log\n# INTERACTION\tts_ms\tinterlocutor\tquestion\tanswer\tconcept_ids\tscore"
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let cid_list: Vec<String> = rec.concept_ids.iter().map(|id| id.to_string()).collect();
+        writeln!(
+            file,
+            "INTERACTION\t{}\t{}\t{}\t{}\t{}\t{:.3}",
+            rec.ts_ms,
+            sanitize_tsv_field(&rec.interlocutor),
+            sanitize_tsv_field(&rec.question),
+            sanitize_tsv_field(&rec.answer),
+            cid_list.join(","),
+            rec.score
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn save_interlocutors_tsv(&self, path: &Path) -> Result<(), String> {
+        if let Some(p) = path.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        let mut out = String::from(
+            "# euglena innerworld interlocutor profiles\n# INTERLOCUTOR\tname\tcount\tlast_seen_ms\tavg_sentiment\ttop_topics\n",
+        );
+        for prof in self.interlocutors.values() {
+            let mut topics: Vec<(&ConceptId, &f32)> = prof.topic_weights.iter().collect();
+            topics.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let top_names: Vec<String> = topics
+                .into_iter()
+                .take(5)
+                .map(|(&cid, &w)| {
+                    let s = self.dict.get(cid).map(|e| e.surface.as_str()).unwrap_or("?");
+                    format!("{s}:{w:.2}")
+                })
+                .collect();
+            out.push_str(&format!(
+                "INTERLOCUTOR\t{}\t{}\t{}\t{:.2}\t{}\n",
+                sanitize_tsv_field(&prof.name),
+                prof.interactions_count,
+                prof.last_seen_ms,
+                prof.avg_sentiment,
+                top_names.join(", ")
+            ));
+        }
+        fs::write(path, out).map_err(|e| e.to_string())
+    }
+
+    /// Ask as a named interlocutor: learns concepts/relations from the question itself, searches
+    /// both ingested files and prior interaction memory, differentiates interlocutors, and writes
+    /// a timestamped record to `interactions_log` when provided.
+    pub fn ask_as(
+        &mut self,
+        interlocutor: &str,
+        question: &str,
+        interactions_log: Option<&Path>,
+    ) -> String {
+        let speaker = normalize_interlocutor(interlocutor);
+        let ts_ms = now_ms();
+
+        // Learn concepts and structural links directly from the incoming question
+        let q_clauses = parse_text_into_clauses(
+            &mut self.dict,
+            &mut self.inner,
+            Some(self.resolver.as_ref()),
+            question,
+        );
+        for cl in &q_clauses {
+            for &(s, r, o) in &cl.edges {
+                let rel_name = self.dict.get(r).map(|e| e.surface.clone()).unwrap_or_else(|| "related_to".into());
+                self.dict.add_link(s, &rel_name, o, 0.35);
+            }
+        }
         let q_blob = SemanticBlobVector::from_clauses(&q_clauses, &self.dict);
         let q_graph = ConceptGraph::from_clauses(&q_clauses);
         let q_lower = question.to_ascii_lowercase();
+        let q_valence = infer_question_valence(&q_lower);
         let asking_diff = q_lower.contains("changed") || q_lower.contains("diff");
 
-        let mut ranked: Vec<(f32, &FileKnowledge)> = self
-            .files
-            .values()
-            .map(|fk| {
-                let v = q_blob.cosine(&fk.blob);
-                let g = q_graph.edge_jaccard(&fk.graph);
-                let score = 0.75 * v + 0.25 * g;
-                (score, fk)
-            })
-            .collect();
-        ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut best_prior_interaction: Option<(f32, usize)> = None;
+        for (idx, prev) in self.interactions.iter().enumerate() {
+            let p_clauses = parse_text_into_clauses(&mut self.dict, &mut self.inner, None, &prev.question);
+            let p_blob = SemanticBlobVector::from_clauses(&p_clauses, &self.dict);
+            let sim = q_blob.cosine(&p_blob);
+            if sim > 0.25
+                && best_prior_interaction
+                    .map(|(best_s, _)| sim > best_s)
+                    .unwrap_or(true)
+            {
+                best_prior_interaction = Some((sim, idx));
+            }
+        }
 
-        let Some((best_score, best_file)) = ranked.first() else {
-            return "No matching knowledge found.".to_string();
+        let (reply, best_score) = if self.files.is_empty() {
+            if let Some((sim, idx)) = best_prior_interaction {
+                let prev = &self.interactions[idx];
+                (
+                    format!(
+                        "speaker={speaker} | past_interaction(with={}, sim={sim:.3}) | answer=\"{}\"",
+                        prev.interlocutor, prev.answer
+                    ),
+                    sim,
+                )
+            } else {
+                ("No files ingested yet.".to_string(), 0.0)
+            }
+        } else {
+            let mut ranked: Vec<(f32, &FileKnowledge)> = self
+                .files
+                .values()
+                .map(|fk| {
+                    let v = q_blob.cosine(&fk.blob);
+                    let g = q_graph.edge_jaccard(&fk.graph);
+                    let score = 0.75 * v + 0.25 * g;
+                    (score, fk)
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+            if let Some(&(score, best_file)) = ranked.first() {
+                if asking_diff {
+                    if let Some(last) = best_file.deltas.last() {
+                        (
+                            format!(
+                                "file={} rev={} (+{} clauses, -{} clauses, delta_concepts={}) added={:?} removed={:?}",
+                                best_file.path,
+                                last.revision,
+                                last.added_clauses.len(),
+                                last.removed_clauses.len(),
+                                last.vector_delta.len(),
+                                last.added_clauses,
+                                last.removed_clauses
+                            ),
+                            score,
+                        )
+                    } else {
+                        ("No delta history recorded.".to_string(), score)
+                    }
+                } else {
+                    let mut best_clause = best_file.latest_clauses.first().cloned().unwrap_or_default();
+                    let mut best_clause_score = -1.0f32;
+                    for cl in &best_file.latest_clauses {
+                        let parsed = parse_text_into_clauses(&mut self.dict, &mut self.inner, None, cl);
+                        let b = SemanticBlobVector::from_clauses(&parsed, &self.dict);
+                        let s = q_blob.cosine(&b);
+                        if s > best_clause_score {
+                            best_clause_score = s;
+                            best_clause = cl.clone();
+                        }
+                    }
+
+                    let mut rel_notes = Vec::new();
+                    for &(s, r, o) in best_file.graph.edges.keys() {
+                        if q_blob.sparse.contains_key(&s)
+                            || q_blob.sparse.contains_key(&o)
+                            || q_blob.sparse.contains_key(&r)
+                        {
+                            let sn = self.dict.get(s).map(|e| e.surface.as_str()).unwrap_or("?");
+                            let rn = self.dict.get(r).map(|e| e.surface.as_str()).unwrap_or("?");
+                            let on = self.dict.get(o).map(|e| e.surface.as_str()).unwrap_or("?");
+                            rel_notes.push(format!("({sn}) -[{rn}]-> ({on})"));
+                        }
+                    }
+
+                    let mut out = format!(
+                        "best_file={} (score={:.3}) | answer=\"{}\" | relations=[{}]",
+                        best_file.path,
+                        score,
+                        best_clause,
+                        rel_notes.into_iter().take(6).collect::<Vec<_>>().join("; ")
+                    );
+                    if let Some((sim, idx)) = best_prior_interaction {
+                        if sim > score {
+                            let prev = &self.interactions[idx];
+                            out.push_str(&format!(
+                                " | prior_memory(speaker={}, sim={sim:.3}, q=\"{}\")",
+                                prev.interlocutor, prev.question
+                            ));
+                        }
+                    }
+                    (out, score)
+                }
+            } else {
+                ("No matching knowledge found.".to_string(), 0.0)
+            }
         };
 
-        if asking_diff {
-            if let Some(last) = best_file.deltas.last() {
-                return format!(
-                    "file={} rev={} (+{} clauses, -{} clauses, delta_concepts={}) added={:?} removed={:?}",
-                    best_file.path,
-                    last.revision,
-                    last.added_clauses.len(),
-                    last.removed_clauses.len(),
-                    last.vector_delta.len(),
-                    last.added_clauses,
-                    last.removed_clauses
+        // Update interlocutor profile AFTER searching prior memory so current prompt doesn't match itself
+        let is_new_speaker = !self.interlocutors.contains_key(&speaker);
+        let profile = self
+            .interlocutors
+            .entry(speaker.clone())
+            .or_insert_with(|| InterlocutorProfile {
+                name: speaker.clone(),
+                interactions_count: 0,
+                last_seen_ms: ts_ms,
+                topic_weights: BTreeMap::new(),
+                avg_sentiment: 0.0,
+            });
+        profile.interactions_count += 1;
+        profile.last_seen_ms = ts_ms;
+        profile.avg_sentiment = (profile.avg_sentiment * 0.7) + (q_valence * 0.3);
+        for (&cid, &w) in &q_blob.sparse {
+            *profile.topic_weights.entry(cid).or_insert(0.0) += w;
+        }
+        let prof_count = profile.interactions_count;
+
+        let concept_ids: Vec<ConceptId> = q_blob.sparse.keys().copied().collect();
+        let rec = InteractionRecord {
+            ts_ms,
+            interlocutor: speaker.clone(),
+            question: question.to_string(),
+            answer: reply.clone(),
+            concept_ids,
+            score: best_score,
+        };
+        if let Some(log_path) = interactions_log {
+            let _ = Self::append_interaction_tsv(log_path, &rec);
+        }
+        self.interactions.push(rec);
+        self.dirty_for_analysis = true;
+        self.inner.record(
+            "interaction_learned",
+            best_score.clamp(0.30, 1.0),
+            format!(
+                "speaker={speaker} (turn={prof_count}, new={is_new_speaker}, valence={q_valence:.2}) q_concepts={}",
+                q_blob.sparse.len()
+            ),
+        );
+        reply
+    }
+
+    pub fn answer(&mut self, question: &str) -> String {
+        self.ask_as("user", question, None)
+    }
+
+    /// Background/periodic self-reflection pass (holistic + analytic) producing innerworld
+    /// thoughts, impressions, and sentiments from ingested files and interlocutor history.
+    pub fn run_self_analysis_cycle(&mut self) -> usize {
+        let mut insights = 0usize;
+
+        for fk in self.files.values() {
+            let total_nodes = fk.graph.nodes.len().max(1);
+            let mut noise_cnt = 0usize;
+            let mut degree_scores: Vec<(ConceptId, u32)> = fk
+                .graph
+                .nodes
+                .iter()
+                .map(|(&cid, n)| {
+                    if self.inner.quarantined_noise.contains(&cid) {
+                        noise_cnt += 1;
+                    }
+                    (cid, n.frequency)
+                })
+                .collect();
+            degree_scores.sort_by(|a, b| b.1.cmp(&a.1));
+            let top_terms: Vec<&str> = degree_scores
+                .iter()
+                .take(4)
+                .filter_map(|(cid, _)| self.dict.get(*cid).map(|e| e.surface.as_str()))
+                .collect();
+            let density = (fk.graph.edges.len() as f32) / (total_nodes as f32);
+            let summary = format!(
+                "concepts={} edges={} revs={} hubs=[{}]",
+                fk.graph.nodes.len(),
+                fk.graph.edges.len(),
+                fk.deltas.len(),
+                top_terms.join(", ")
+            );
+            self.inner
+                .record_impression(&format!("file:{}", fk.path), summary, density);
+            insights += 1;
+
+            let noise_ratio = (noise_cnt as f32) / (total_nodes as f32);
+            if noise_ratio > 0.25 {
+                self.inner.record_sentiment(
+                    &format!("file:{}", fk.path),
+                    "caution",
+                    -0.35,
+                    noise_ratio.min(1.0),
+                );
+            } else {
+                self.inner.record_sentiment(
+                    &format!("file:{}", fk.path),
+                    "curiosity",
+                    0.45 + (density * 0.1).min(0.45),
+                    (0.35 + density * 0.2).min(0.95),
                 );
             }
+            insights += 1;
         }
 
-        let mut best_clause = best_file.latest_clauses.first().cloned().unwrap_or_default();
-        let mut best_clause_score = -1.0f32;
-        for cl in &best_file.latest_clauses {
-            let parsed = parse_text_into_clauses(&mut self.dict, &mut self.inner, None, cl);
-            let b = SemanticBlobVector::from_clauses(&parsed, &self.dict);
-            let s = q_blob.cosine(&b);
-            if s > best_clause_score {
-                best_clause_score = s;
-                best_clause = cl.clone();
+        // Pairwise holistic similarity scan across ingested files
+        let keys: Vec<String> = self.files.keys().cloned().collect();
+        for i in 0..keys.len() {
+            for j in (i + 1)..keys.len().min(i + 5) {
+                if let Some((v, g, same)) = self.compare_meaning(&keys[i], &keys[j]) {
+                    if same || v < 0.10 {
+                        let kind = if same { "semantic_harmony" } else { "semantic_divergence" };
+                        self.inner.record(
+                            kind,
+                            v.max(g).max(0.25),
+                            format!("{} <-> {} (vec={v:.2}, graph={g:.2})", keys[i], keys[j]),
+                        );
+                        insights += 1;
+                    }
+                }
             }
         }
 
-        let mut rel_notes = Vec::new();
-        for &(s, r, o) in best_file.graph.edges.keys() {
-            if q_blob.sparse.contains_key(&s) || q_blob.sparse.contains_key(&o) || q_blob.sparse.contains_key(&r) {
-                let sn = self.dict.get(s).map(|e| e.surface.as_str()).unwrap_or("?");
-                let rn = self.dict.get(r).map(|e| e.surface.as_str()).unwrap_or("?");
-                let on = self.dict.get(o).map(|e| e.surface.as_str()).unwrap_or("?");
-                rel_notes.push(format!("({sn}) -[{rn}]-> ({on})"));
-            }
+        // Interlocutor differentiation & sentiment synthesis
+        for (name, prof) in &self.interlocutors {
+            let mut ranked_topics: Vec<(ConceptId, f32)> =
+                prof.topic_weights.iter().map(|(&k, &v)| (k, v)).collect();
+            ranked_topics.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let top_names: Vec<&str> = ranked_topics
+                .iter()
+                .take(4)
+                .filter_map(|(cid, _)| self.dict.get(*cid).map(|e| e.surface.as_str()))
+                .collect();
+            self.inner.record_impression(
+                &format!("interlocutor:{name}"),
+                format!(
+                    "turns={} avg_sentiment={:.2} favorite_topics=[{}]",
+                    prof.interactions_count,
+                    prof.avg_sentiment,
+                    top_names.join(", ")
+                ),
+                ranked_topics.len() as f32,
+            );
+            let (label, valence) = if prof.avg_sentiment < -0.15 {
+                ("caution", prof.avg_sentiment)
+            } else if prof.interactions_count >= 2 {
+                ("trust", (0.40 + prof.avg_sentiment * 0.5).min(0.95))
+            } else {
+                ("interest", 0.30)
+            };
+            let intensity = ((prof.interactions_count as f32) * 0.2).clamp(0.25, 1.0);
+            self.inner
+                .record_sentiment(&format!("interlocutor:{name}"), label, valence, intensity);
+            insights += 2;
         }
 
-        format!(
-            "best_file={} (score={:.3}) | answer=\"{}\" | relations=[{}]",
-            best_file.path,
-            best_score,
-            best_clause,
-            rel_notes.into_iter().take(6).collect::<Vec<_>>().join("; ")
-        )
+        self.inner.record(
+            "self_analysis_cycle",
+            0.90,
+            format!(
+                "reflected on files={} dict={} interactions={} interlocutors={} noise={}",
+                self.files.len(),
+                self.dict.entries.len(),
+                self.interactions.len(),
+                self.interlocutors.len(),
+                self.inner.quarantined_noise.len()
+            ),
+        );
+        self.dirty_for_analysis = false;
+        insights + 1
+    }
+
+    pub fn save_all_state(&self, workspace_root: &Path) -> Result<(), String> {
+        let iw = workspace_root.join("innerworld");
+        self.save_snapshot(&iw.join("dictionary_state.tsv"), &iw.join("thoughts.tsv"))?;
+        self.inner.save_impressions_tsv(&iw.join("impressions.tsv"))?;
+        self.inner.save_sentiments_tsv(&iw.join("sentiments.tsv"))?;
+        self.save_interlocutors_tsv(&iw.join("interlocutors.tsv"))
     }
 
     pub fn save_snapshot(&self, state_path: &Path, innerworld_path: &Path) -> Result<(), String> {
+        if let Some(p) = state_path.parent() {
+            let _ = fs::create_dir_all(p);
+        }
         let mut out = String::new();
         out.push_str("# euglena Vector+Graph Dictionary & Semantic State\n");
         for (id, e) in &self.dict.entries {
@@ -1721,23 +2220,85 @@ impl AdaptiveSleeper {
     }
 }
 
+fn normalize_interlocutor(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        "anonymous".to_string()
+    } else {
+        trimmed
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect()
+    }
+}
+
+fn infer_question_valence(q_lower: &str) -> f32 {
+    const POS: &[&str] = &["thanks", "good", "great", "learn", "trust", "harmony", "help", "love", "why", "how"];
+    const NEG: &[&str] = &["error", "fail", "wrong", "broken", "noise", "pain", "bad", "stop", "conflict"];
+    let mut score = 0.0f32;
+    for p in POS {
+        if q_lower.contains(p) {
+            score += 0.25;
+        }
+    }
+    for n in NEG {
+        if q_lower.contains(n) {
+            score -= 0.30;
+        }
+    }
+    score.clamp(-1.0, 1.0)
+}
+
+fn spawn_self_analysis_thread(
+    brain: Arc<Mutex<EuglenaBrain>>,
+    workspace_root: PathBuf,
+    interval_ms: u64,
+) -> thread::JoinHandle<()> {
+    thread::Builder::new()
+        .name("euglena-self-analysis".to_string())
+        .spawn(move || {
+            let step_ms = 100u64;
+            let mut waited_ms = 0u64;
+            while !STOP_REQUESTED.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(step_ms));
+                waited_ms += step_ms;
+                if waited_ms < interval_ms {
+                    continue;
+                }
+                waited_ms = 0;
+                if let Ok(mut guard) = brain.lock() {
+                    if guard.dirty_for_analysis {
+                        let insights = guard.run_self_analysis_cycle();
+                        let _ = guard.save_all_state(&workspace_root);
+                        println!("[euglena:reflect] synthesized {insights} innerworld insights");
+                    }
+                }
+            }
+        })
+        .expect("spawn self-analysis thread")
+}
+
 fn watch_folder(dir: &Path, workspace_root: &Path) -> Result<(), String> {
     unsafe {
         signal(2, on_signal);
         signal(15, on_signal);
     }
-    let mut brain = EuglenaBrain::with_workspace(workspace_root);
+    let mut initial = EuglenaBrain::with_workspace(workspace_root);
     let mut watcher = InotifyWatcher::new(dir)?;
     let mut sleeper = AdaptiveSleeper::new(250, 30_000);
-    let state_file = workspace_root.join("innerworld").join("dictionary_state.tsv");
-    let thoughts_file = workspace_root.join("innerworld").join("thoughts.tsv");
 
-    scan_dir_into(&mut brain, dir);
-    let _ = brain.save_snapshot(&state_file, &thoughts_file);
+    scan_dir_into(&mut initial, dir);
+    let _ = initial.run_self_analysis_cycle();
+    let _ = initial.save_all_state(workspace_root);
+    let init_files = initial.files.len();
+
+    let brain = Arc::new(Mutex::new(initial));
+    let analyzer = spawn_self_analysis_thread(Arc::clone(&brain), workspace_root.to_path_buf(), 2_000);
+
     println!(
-        "[euglena] watching {} ({} initial files), sleep=[{}..{}ms]",
+        "[euglena] watching {} ({} initial files), sleep=[{}..{}ms], self-analysis thread active",
         dir.display(),
-        brain.files.len(),
+        init_files,
         sleeper.min_ms,
         sleeper.max_ms
     );
@@ -1754,14 +2315,90 @@ fn watch_folder(dir: &Path, workspace_root: &Path) -> Result<(), String> {
         }
         sleeper.on_event_wake();
         let unique: BTreeSet<PathBuf> = events.into_iter().collect();
-        for p in unique {
-            match brain.ingest_file(&p) {
-                Ok(out) => println!("[euglena] wake on {}: {:?}", p.display(), out),
-                Err(e) => eprintln!("[euglena] error {}: {e}", p.display()),
+        if let Ok(mut guard) = brain.lock() {
+            for p in unique {
+                match guard.ingest_file(&p) {
+                    Ok(out) => println!("[euglena] wake on {}: {:?}", p.display(), out),
+                    Err(e) => eprintln!("[euglena] error {}: {e}", p.display()),
+                }
             }
+            let _ = guard.save_all_state(workspace_root);
         }
-        let _ = brain.save_snapshot(&state_file, &thoughts_file);
     }
+    let _ = analyzer.join();
+    Ok(())
+}
+
+fn interact_loop(dir: &Path, workspace_root: &Path, initial_speaker: &str) -> Result<(), String> {
+    unsafe {
+        signal(2, on_signal);
+        signal(15, on_signal);
+    }
+    let mut initial = EuglenaBrain::with_workspace(workspace_root);
+    scan_dir_into(&mut initial, dir);
+    let _ = initial.run_self_analysis_cycle();
+    let _ = initial.save_all_state(workspace_root);
+
+    let brain = Arc::new(Mutex::new(initial));
+    let analyzer = spawn_self_analysis_thread(Arc::clone(&brain), workspace_root.to_path_buf(), 2_000);
+    let interactions_log = workspace_root.join("interactions").join("interactions.tsv");
+    let mut speaker = normalize_interlocutor(initial_speaker);
+
+    println!(
+        "[euglena] interactive mode | speaker={speaker} | commands: /speaker <name>, /analyze, /stats, /quit"
+    );
+    let stdin = std::io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut line = String::new();
+    while !STOP_REQUESTED.load(Ordering::Relaxed) {
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "/quit" || trimmed == "/exit" {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/speaker ").or_else(|| trimmed.strip_prefix("/interlocutor ")) {
+            speaker = normalize_interlocutor(rest);
+            println!("[euglena] active interlocutor -> {speaker}");
+            continue;
+        }
+        if trimmed == "/analyze" {
+            if let Ok(mut guard) = brain.lock() {
+                let c = guard.run_self_analysis_cycle();
+                let _ = guard.save_all_state(workspace_root);
+                println!("[euglena] self-analysis ran ({c} insights)");
+            }
+            continue;
+        }
+        if trimmed == "/stats" {
+            if let Ok(guard) = brain.lock() {
+                println!(
+                    "[euglena] files={} dict={} interactions={} interlocutors={} thoughts={} impressions={} sentiments={}",
+                    guard.files.len(),
+                    guard.dict.entries.len(),
+                    guard.interactions.len(),
+                    guard.interlocutors.len(),
+                    guard.inner.thoughts.len(),
+                    guard.inner.impressions.len(),
+                    guard.inner.sentiments.len()
+                );
+            }
+            continue;
+        }
+        if let Ok(mut guard) = brain.lock() {
+            let reply = guard.ask_as(&speaker, trimmed, Some(&interactions_log));
+            let _ = guard.save_all_state(workspace_root);
+            println!("[{speaker}] -> {reply}");
+        }
+    }
+    STOP_REQUESTED.store(true, Ordering::Relaxed);
+    let _ = analyzer.join();
     Ok(())
 }
 
@@ -1839,14 +2476,58 @@ fn sha256_hex(data: &[u8]) -> String {
     hex
 }
 
+fn infer_workspace_root(dir: &Path) -> PathBuf {
+    let is_ws = |p: &Path| p.join("adn").exists() || p.join("outsideworld").exists() || p.join("interactions").exists();
+    if is_ws(dir) {
+        return dir.to_path_buf();
+    }
+    if let Some(p1) = dir.parent() {
+        if is_ws(p1) {
+            return p1.to_path_buf();
+        }
+        if let Some(p2) = p1.parent() {
+            if is_ws(p2) {
+                return p2.to_path_buf();
+            }
+        }
+    }
+    dir.to_path_buf()
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
         Some("watch") => {
             let dir = PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("sensors/inbox"));
-            let ws = PathBuf::from(args.get(3).map(|s| s.as_str()).unwrap_or("."));
+            let ws = args
+                .get(3)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| infer_workspace_root(&dir));
             if let Err(e) = watch_folder(&dir, &ws) {
                 eprintln!("euglena watch error: {e}");
+                process::exit(1);
+            }
+        }
+        Some("interact") => {
+            let mut speaker = "user".to_string();
+            let mut pos_args = Vec::new();
+            let mut i = 2usize;
+            while i < args.len() {
+                if (args[i] == "--speaker" || args[i] == "--interlocutor") && i + 1 < args.len() {
+                    speaker = args[i + 1].clone();
+                    i += 2;
+                } else {
+                    pos_args.push(args[i].clone());
+                    i += 1;
+                }
+            }
+            let dir = PathBuf::from(pos_args.first().map(|s| s.as_str()).unwrap_or("sensors/inbox"));
+            let ws = pos_args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| infer_workspace_root(&dir));
+            if let Err(e) = interact_loop(&dir, &ws, &speaker) {
+                eprintln!("euglena interact error: {e}");
                 process::exit(1);
             }
         }
@@ -1862,13 +2543,33 @@ fn main() {
         }
         Some("ask") if args.len() >= 4 => {
             let dir = PathBuf::from(&args[2]);
-            let q = args[3..].join(" ");
-            let mut brain = EuglenaBrain::with_workspace(&dir);
+            let mut speaker = "user".to_string();
+            let mut ws_override: Option<PathBuf> = None;
+            let mut q_parts = Vec::new();
+            let mut i = 3usize;
+            while i < args.len() {
+                if (args[i] == "--speaker" || args[i] == "--interlocutor") && i + 1 < args.len() {
+                    speaker = args[i + 1].clone();
+                    i += 2;
+                } else if args[i] == "--workspace" && i + 1 < args.len() {
+                    ws_override = Some(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                } else {
+                    q_parts.push(args[i].clone());
+                    i += 1;
+                }
+            }
+            let ws = ws_override.unwrap_or_else(|| infer_workspace_root(&dir));
+            let mut brain = EuglenaBrain::with_workspace(&ws);
             scan_dir_into(&mut brain, &dir);
-            println!("{}", brain.answer(&q));
+            let log_path = ws.join("interactions").join("interactions.tsv");
+            let reply = brain.ask_as(&speaker, &q_parts.join(" "), Some(&log_path));
+            let _ = brain.run_self_analysis_cycle();
+            let _ = brain.save_all_state(&ws);
+            println!("{reply}");
         }
         _ => {
-            eprintln!("Usage:\n  euglena watch <dir> [workspace_root]\n  euglena compare <file_a> <file_b> [workspace_root]\n  euglena ask <dir> <question>");
+            eprintln!("Usage:\n  euglena watch <dir> [workspace_root]\n  euglena interact [dir] [workspace_root] [--speaker <name>]\n  euglena compare <file_a> <file_b> [workspace_root]\n  euglena ask <dir> [--speaker <name>] [--workspace <root>] <question>");
             process::exit(1);
         }
     }
@@ -1963,7 +2664,11 @@ mod tests {
 
     #[test]
     fn loads_outsideworld_and_keeps_innerworld_separate() {
-        let root = Path::new(".");
+        let root = if Path::new("outsideworld").exists() {
+            Path::new(".")
+        } else {
+            Path::new("inoffensive-ugly-brain")
+        };
         let brain = EuglenaBrain::with_workspace(root);
         let fire_id = brain.dict.lookup_id("fire").unwrap();
         let fire_entry = brain.dict.get(fire_id).unwrap();
@@ -2072,5 +2777,92 @@ mod tests {
             "got {interp:?}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn learns_from_interactions_and_differentiates_interlocutors() {
+        let ws = PathBuf::from("/tmp/euglena_inter_test");
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("interactions")).unwrap();
+        let log_path = ws.join("interactions").join("interactions.tsv");
+
+        let mut brain = EuglenaBrain::new();
+        brain
+            .ingest_content(
+                "memory.txt",
+                FileInterpreter::KnownRagText { format: "txt".into() },
+                "Conscience integrates memory and sensations into unified perception.",
+            )
+            .unwrap();
+
+        // Alice introduces a new concept (`epigenetics`) via a question; Bob asks about conflict/error
+        let a1 = brain.ask_as("Alice", "How does epigenetics guide memory?", Some(&log_path));
+        assert!(a1.contains("memory.txt"), "got {a1}");
+        assert!(brain.dict.lookup_id("epigenetics").is_some(), "should learn new word from question");
+
+        let _b1 = brain.ask_as("Bob!", "Why is this error broken?", Some(&log_path));
+        assert!(brain.interlocutors.contains_key("alice"));
+        assert!(brain.interlocutors.contains_key("bob_"));
+        assert_eq!(brain.interlocutors["alice"].interactions_count, 1);
+        assert_eq!(brain.interlocutors["bob_"].interactions_count, 1);
+        assert!(brain.interlocutors["alice"].avg_sentiment > brain.interlocutors["bob_"].avg_sentiment);
+
+        // Reload interactions into a fresh brain from timestamped TSV and verify continuity
+        let mut reloaded = EuglenaBrain::new();
+        let count = reloaded.load_interactions_tsv(&log_path).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(reloaded.interactions.len(), 2);
+        assert!(reloaded.interactions[0].ts_ms > 0);
+        let recall = reloaded.ask_as("carol", "What did epigenetics guide?", None);
+        assert!(recall.contains("with=alice"), "expected recall from alice's question, got {recall}");
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn self_analysis_thread_writes_impressions_sentiments_and_stops_cleanly() {
+        let ws = PathBuf::from("/tmp/euglena_reflect_test");
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+
+        let mut initial = EuglenaBrain::new();
+        initial
+            .ingest_content(
+                "guide.md",
+                FileInterpreter::KnownRagText { format: "md".into() },
+                "Awareness harmonizes perception and curiosity.",
+            )
+            .unwrap();
+        initial.ask_as("alice", "Thanks, how does curiosity work?", None);
+        initial.ask_as("alice", "Why does awareness grow?", None);
+        initial.ask_as("bob", "Why did error fail broken test?", None);
+        assert!(initial.dirty_for_analysis);
+
+        STOP_REQUESTED.store(false, Ordering::Relaxed);
+        let brain = Arc::new(Mutex::new(initial));
+        let handle = spawn_self_analysis_thread(Arc::clone(&brain), ws.clone(), 120);
+
+        // Wait up to ~1.5s for background self-analysis thread to flush innerworld files
+        for _ in 0..15 {
+            thread::sleep(Duration::from_millis(100));
+            if ws.join("innerworld").join("sentiments.tsv").exists() {
+                break;
+            }
+        }
+        STOP_REQUESTED.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        let guard = brain.lock().unwrap();
+        assert!(!guard.dirty_for_analysis);
+        assert!(guard.inner.impressions.contains_key("file:guide.md"));
+        assert!(guard.inner.impressions.contains_key("interlocutor:alice"));
+        assert_eq!(guard.inner.sentiments["interlocutor:alice"].label, "trust");
+        assert_eq!(guard.inner.sentiments["interlocutor:bob"].label, "caution");
+        assert!(ws.join("innerworld").join("impressions.tsv").exists());
+        assert!(ws.join("innerworld").join("sentiments.tsv").exists());
+        assert!(ws.join("innerworld").join("interlocutors.tsv").exists());
+
+        STOP_REQUESTED.store(false, Ordering::Relaxed);
+        let _ = fs::remove_dir_all(&ws);
     }
 }

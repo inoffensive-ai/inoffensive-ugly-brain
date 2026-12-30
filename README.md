@@ -49,9 +49,10 @@
 | [04-affect-morals-reality-and-self.md](./04-affect-morals-reality-and-self.md) | Temperament vs. Character, Emotions vs. Sentiments, Moral Boundaries, Reality Testing & Self/World boundary, Self-Awareness (`"I am"`) |
 | [adn/](./adn/README.md) | Genetic semantic tokenization rules (vs. LLM byte tokens), morpheme/compound validity (`pre + conscience -> preconscience`), unknown & random noise resolution |
 | [outsideworld/](./outsideworld/README.md) | Grounded canonical real-life concepts, sensory phenomena, kinship, artifacts, and causal laws ([world-ontology.tsv](./outsideworld/world-ontology.tsv)) |
-| [innerworld/](./innerworld/README.md) | Internal thoughts, working hypotheses, unresolved/tentative words, noise quarantine, and dictionary snapshot ([thoughts.tsv](./innerworld/thoughts.tsv)) |
+| [innerworld/](./innerworld/README.md) | Internal thoughts, holistic impressions, enduring sentiments, interlocutor profiles, noise quarantine, and dictionary snapshot |
+| [interactions/](./interactions/README.md) | Timestamped interlocutor-tagged dialogue log (`interactions.tsv`) feeding live learning and rapport |
 | [sensors/](./sensors/README.md) | Sensory input folder (`sensors/inbox/`) watched via `inotify` for arriving files |
-| [euglena.rs](./euglena.rs) | Pure-Rust `std` adaptive folder organism: `inotify` wakeup + exponential sleep, Vector+Graph dictionary, `adn` composition, diff-only RAG, equivalence & QA |
+| [euglena.rs](./euglena.rs) | Pure-Rust `std` adaptive folder organism: `inotify` wakeup, background self-analysis thread, interlocutor interactions, Vector+Graph dictionary, `adn` rules & diff RAG |
 
 ---
 

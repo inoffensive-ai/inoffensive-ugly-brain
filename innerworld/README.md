@@ -1,7 +1,9 @@
-# `innerworld/` — Internal Thoughts, Hypotheses & Unverified Cognition
+# `innerworld/` — Internal Thoughts, Impressions, Sentiments & Interlocutor Models
 
-`innerworld/` represents `euglena`'s internal cognitive state:
-- **Active Thoughts & Working Memory:** What file or concept currently has attention, current sleep/wake tempo, and active goal.
-- **Imagination & Tentative Hypotheses:** Synthesized or decomposed words (e.g., `preconscience`), inferred meanings for newly seen unknown words, and counterfactual questions.
-- **Quarantined Noise / Random Tokens:** Unknown strings that fail structural/context checks are isolated here (`status=unresolved_noise`) so they cannot overwrite canonical reality in `../outsideworld/`.
-- **Thought Log / Snapshot:** `thoughts.tsv` records persistent thought entries, tentative dictionary discoveries, and belief revisions emitted by `euglena`.
+`innerworld/` represents `euglena`'s internal cognitive & affective state, kept strictly separate from `../outsideworld/` canonical reality:
+
+- **`thoughts.tsv`:** Continuous thoughts, cross-file discoveries, blocked `adn` compositions (`adn_block`), inferred tentative words, and self-analysis reflections.
+- **`impressions.tsv`:** Holistic first impressions produced by the background self-analysis thread (`novelty_ratio`, `clarity`, `concept_density`, surprise).
+- **`sentiments.tsv`:** Enduring affective attitudes (`curiosity`, `trust`, `caution`, `confusion`, `interest`) toward specific concepts, files, and interlocutors (`valence` in `[-1.0, +1.0]`).
+- **`interlocutors.tsv`:** Distinct profiles per speaker (`user`, `alice`, etc.) tracking interaction count, rapport/sentiment, and preferred topic concepts.
+- **`dictionary_state.tsv`:** Snapshot of the live Vector+Graph `ConceptDictionary` and ingested file/graph delta state.
