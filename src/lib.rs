@@ -1,11 +1,6 @@
-//! `ugly_brain` — Reusable mathematical cognitive architecture & `euglena` workspace daemon modules (pure Rust `std`).
+//! `ugly_brain` — Closed-loop mathematical cognitive architecture & `euglena` workspace daemon (pure Rust `std`).
 
-pub mod adn;
-pub mod brain;
-pub mod codec;
-pub mod graph_export;
-pub mod math_model;
-pub mod persistence;
-pub mod sensor;
-pub mod staging;
-pub mod tools;
+pub mod euglena;
+pub mod lexicon;
+pub mod loops;
+pub mod math_core;

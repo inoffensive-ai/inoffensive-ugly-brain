@@ -1,0 +1,2311 @@
+//! Closed-loop cognition (`loops.rs`): efference prediction error, volition & drive arbitration,
+//! SHA-256 deduplicated ingestion, coarse-to-fine retrieval with termination budgets, sleep
+//! consolidation, crash-safe atomic persistence, and dual-topology graph export.
+
+use crate::lexicon::{
+    canonical_concept_id, canonical_id, extract_inline_attrs, infer_pos_fallback, is_stopword,
+    lex_words, noise_probability, normalize_surface, split_clauses, ActorProfile, AdnRules,
+    EncodedClause, EncodedToken, FileInterpreter, FileMimeTool, PartOfSpeech, StagingMemory,
+    SurfaceCodec, ToolRegistry,
+};
+use crate::math_core::{
+    ActorId, AffectPAD, ConceptId, DriveArbitrator, DriveMode, HybridStateVector,
+    InteroceptiveState, InvertedConceptIndex, KnowledgeManifold, NumericConcept,
+    PredictiveObserver, ReasoningChain, RelationId, SearchBudget, SelfAgencyModel, StopReason,
+    TemperamentAndMorals, Vec64,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const GROUND_CANONICAL: f32 = 1.0;
+pub const GROUND_COMPOSED: f32 = 0.85;
+pub const GROUND_INFERRED: f32 = 0.55;
+pub const GROUND_NOISE: f32 = 0.05;
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+pub fn sanitize_tsv_field(s: &str) -> String {
+    s.replace(['\t', '\n', '\r'], " ")
+}
+
+/// Crash-safe file replacement: sibling temp file -> `fsync` -> `fs::rename` -> parent dir `fsync`.
+pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("euglena");
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{fname}.tmp.{}.{seq}", process::id()));
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|e| format!("open tmp {}: {e}", tmp.display()))?;
+        f.write_all(data)
+            .map_err(|e| format!("write tmp {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync tmp {}: {e}", tmp.display()))?;
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename {} -> {}: {e}", tmp.display(), path.display())
+    })?;
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+pub fn append_line_sync(path: &Path, header: Option<&str>, line: &str) -> Result<(), String> {
+    if let Some(p) = path.parent() {
+        if !p.as_os_str().is_empty() {
+            fs::create_dir_all(p).map_err(|e| format!("create_dir_all {}: {e}", p.display()))?;
+        }
+    }
+    let needs_header = !path.exists() || fs::metadata(path).map(|m| m.len() == 0).unwrap_or(true);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    if needs_header {
+        if let Some(h) = header {
+            writeln!(file, "{h}").map_err(|e| e.to_string())?;
+        }
+    }
+    writeln!(file, "{line}").map_err(|e| e.to_string())?;
+    file.sync_data().map_err(|e| e.to_string())
+}
+
+pub fn export_tsv_to_sqlite(db_path: &Path, sql_script: &str) -> Result<(), String> {
+    if let Some(parent) = db_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+        }
+    }
+    let mut child = std::process::Command::new("sqlite3")
+        .arg(db_path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn sqlite3: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(sql_script.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("sqlite3 failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(())
+}
+
+/// Pure-Rust SHA-256 digest used for file arrival deduplication.
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut s: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64) * 8;
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = s;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        s[0] = s[0].wrapping_add(a);
+        s[1] = s[1].wrapping_add(b);
+        s[2] = s[2].wrapping_add(c);
+        s[3] = s[3].wrapping_add(d);
+        s[4] = s[4].wrapping_add(e);
+        s[5] = s[5].wrapping_add(f);
+        s[6] = s[6].wrapping_add(g);
+        s[7] = s[7].wrapping_add(h);
+    }
+    let mut hex = String::with_capacity(64);
+    for v in s {
+        hex.push_str(&format!("{v:08x}"));
+    }
+    hex
+}
+
+// ---------------------------------------------------------------------------
+// Thought Codes, File State, Interactions & Structured Graph Serializer
+// ---------------------------------------------------------------------------
+
+pub mod thought_code {
+    pub const ADN_COMPOSE: u16 = 1;
+    pub const ADN_BLOCK: u16 = 2;
+    pub const UNKNOWN_INFERRED: u16 = 3;
+    pub const NOISE_QUARANTINE: u16 = 4;
+    pub const WORLD_LOADED: u16 = 5;
+    pub const FILE_ADDED: u16 = 6;
+    pub const FILE_DELTA: u16 = 7;
+    pub const INTERACTION_STAGED: u16 = 8;
+    pub const STAGING_PROMOTED: u16 = 9;
+    pub const ACTOR_QUARANTINED: u16 = 10;
+    pub const ACTOR_ROLLED_BACK: u16 = 11;
+    pub const SEMANTIC_HARMONY: u16 = 12;
+    pub const SEMANTIC_DIVERGENCE: u16 = 13;
+    pub const REFLECTION_CYCLE: u16 = 14;
+    pub const SNAPSHOT_LOADED: u16 = 15;
+    pub const TOOL_OBSERVATION: u16 = 16;
+    pub const EFFERENCE_MISMATCH: u16 = 17;
+    pub const MORAL_VETO: u16 = 18;
+    pub const IDENTITY_CONFLICT: u16 = 19;
+    pub const POWER_THROTTLED: u16 = 20;
+
+    pub fn label(code: u16) -> &'static str {
+        match code {
+            ADN_COMPOSE => "adn_compose",
+            ADN_BLOCK => "adn_block",
+            UNKNOWN_INFERRED => "unknown_word_inferred",
+            NOISE_QUARANTINE => "noise_quarantine",
+            WORLD_LOADED => "outsideworld_loaded",
+            FILE_ADDED => "file_ingested",
+            FILE_DELTA => "file_delta",
+            INTERACTION_STAGED => "interaction_staged",
+            STAGING_PROMOTED => "staging_promoted",
+            ACTOR_QUARANTINED => "actor_quarantined",
+            ACTOR_ROLLED_BACK => "actor_rolled_back",
+            SEMANTIC_HARMONY => "semantic_harmony",
+            SEMANTIC_DIVERGENCE => "semantic_divergence",
+            REFLECTION_CYCLE => "self_analysis_cycle",
+            SNAPSHOT_LOADED => "snapshot_loaded",
+            TOOL_OBSERVATION => "tool_observation",
+            EFFERENCE_MISMATCH => "efference_mismatch",
+            MORAL_VETO => "moral_veto",
+            IDENTITY_CONFLICT => "identity_conflict",
+            POWER_THROTTLED => "power_throttled",
+            _ => "event",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ThoughtMetric {
+    pub ts_ms: u128,
+    pub kind_code: u16,
+    pub confidence: f32,
+    pub target_id: u64,
+    pub aux_id: u64,
+    pub metric_a: f32,
+    pub metric_b: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImpressionMetric {
+    pub ts_ms: u128,
+    pub target_id: u64,
+    pub is_actor: bool,
+    pub concept_count: usize,
+    pub edge_count: usize,
+    pub surprise: f32,
+    pub density: f32,
+    pub hub_ids: Vec<ConceptId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileDelta {
+    pub revision: u32,
+    pub ts_ms: u128,
+    pub sha256: String,
+    pub added_clauses: Vec<Vec<ConceptId>>,
+    pub removed_clauses: Vec<Vec<ConceptId>>,
+    pub added_edges: Vec<(ConceptId, RelationId, ConceptId)>,
+    pub removed_edges: Vec<(ConceptId, RelationId, ConceptId)>,
+    pub vector_delta: BTreeMap<ConceptId, f32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileKnowledge {
+    pub file_id: u64,
+    pub path: String,
+    pub interpreter: FileInterpreter,
+    pub latest_sha256: String,
+    pub clause_seqs: Vec<Vec<ConceptId>>,
+    pub encoded_clauses: Vec<EncodedClause>,
+    pub blob: HybridStateVector,
+    pub edges_weight: BTreeMap<(ConceptId, RelationId, ConceptId), f32>,
+    pub deltas: Vec<FileDelta>,
+    pub surprise: f32,
+    pub efficiency: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum IngestOutcome {
+    Added { revision: u32, concepts: usize, edges: usize },
+    DeltaStored { revision: u32, added_clauses: usize, removed_clauses: usize, delta_concepts: usize },
+    UnchangedDuplicate,
+    SkippedBinary(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct InteractionRecord {
+    pub ts_ms: u128,
+    pub actor_id: ActorId,
+    pub question: String,
+    pub answer: String,
+    pub concept_ids: Vec<ConceptId>,
+    pub query_blob: HybridStateVector,
+    pub score: f32,
+    pub confidence: f32,
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[derive(Debug, Clone)]
+pub struct StructuredGraphFiles {
+    pub nodes_tsv: String,
+    pub edges_tsv: String,
+    pub attributes_tsv: String,
+    pub deltas_tsv: String,
+    pub file_subgraphs_tsv: String,
+    pub graph_json: String,
+    pub graph_dot: String,
+}
+
+impl StructuredGraphFiles {
+    pub fn render(
+        manifold: &KnowledgeManifold,
+        staging: &StagingMemory,
+        files: &BTreeMap<u64, FileKnowledge>,
+        codec: &SurfaceCodec,
+    ) -> Self {
+        let mut nodes_tsv = String::from(
+            "# FORMAT euglena_graph_nodes v1\n# NODE\tid\tsurface\tpos\tgrounding\tconfidence\tfrequency\tvec_l2\tlast_ts_ms\n",
+        );
+        let mut attributes_tsv = String::from(
+            "# FORMAT euglena_graph_attributes v1\n# ATTR\tconcept_id\tsurface\tkey_id\tkey\tval_id\tval\n",
+        );
+        let mut json_nodes = Vec::new();
+        for (&id, c) in &manifold.concepts {
+            let surf = codec.decode(id).unwrap_or("?");
+            let pos = format!("{:?}", PartOfSpeech::from_index(c.pos.argmax()));
+            let vec_l2 = c.vec.l2_norm();
+            nodes_tsv.push_str(&format!(
+                "NODE\t{id}\t{}\t{pos}\t{:.2}\t{:.2}\t{}\t{vec_l2:.3}\t{}\n",
+                sanitize_tsv_field(surf),
+                c.grounding,
+                c.confidence,
+                c.frequency,
+                c.last_ts_ms
+            ));
+            let mut json_attrs_kv = Vec::new();
+            for (&rel_id, val_ids) in &c.attrs {
+                let key_s = codec.decode(rel_id).unwrap_or("attr");
+                let mut json_vals = Vec::new();
+                for &vid in val_ids {
+                    let val_s = codec.decode(vid).unwrap_or("?");
+                    attributes_tsv.push_str(&format!(
+                        "ATTR\t{id}\t{}\t{rel_id}\t{}\t{vid}\t{}\n",
+                        sanitize_tsv_field(surf),
+                        sanitize_tsv_field(key_s),
+                        sanitize_tsv_field(val_s),
+                    ));
+                    json_vals.push(json_escape(val_s));
+                }
+                json_attrs_kv.push(format!("{}:[{}]", json_escape(key_s), json_vals.join(",")));
+            }
+            json_nodes.push(format!(
+                "{{\"id\":\"{id}\",\"surface\":{},\"pos\":{},\"grounding\":{:.2},\"confidence\":{:.2},\"frequency\":{},\"attrs\":{{{}}}}}",
+                json_escape(surf),
+                json_escape(&pos),
+                c.grounding,
+                c.confidence,
+                c.frequency,
+                json_attrs_kv.join(",")
+            ));
+        }
+
+        let mut edges_tsv = String::from(
+            "# FORMAT euglena_graph_edges v1\n# EDGE\tsrc_id\tsrc\trel_id\trel\tdst_id\tdst\ttopology\tweight\tconfidence\treinforcement\tgrounding\tplausibility\tlast_ts_ms\n",
+        );
+        let mut dot = String::from("digraph euglena {\n  rankdir=LR;\n  node [shape=box, style=rounded];\n");
+        let mut json_edges = Vec::new();
+
+        for (&(s, r, d), e) in &manifold.edges {
+            let ss = codec.decode(s).unwrap_or("?");
+            let rs = codec.decode(r).unwrap_or("rel");
+            let ds = codec.decode(d).unwrap_or("?");
+            let topo = manifold.classify_relation(r).as_str();
+            let pl = manifold.transe_plausibility(s, r, d);
+            edges_tsv.push_str(&format!(
+                "EDGE\t{s}\t{}\t{r}\t{}\t{d}\t{}\t{topo}\t{:.3}\t{:.2}\t{}\t{:.2}\t{pl:.3}\t{}\n",
+                sanitize_tsv_field(ss),
+                sanitize_tsv_field(rs),
+                sanitize_tsv_field(ds),
+                e.weight,
+                e.confidence,
+                e.reinforcement,
+                e.grounding,
+                e.last_ts_ms
+            ));
+            let color = match topo {
+                "taxonomic" => "blue",
+                "causal" => "crimson",
+                "morphological" => "darkgreen",
+                _ => "gray40",
+            };
+            dot.push_str(&format!(
+                "  \"n_{s}\" [label={}];\n  \"n_{d}\" [label={}];\n  \"n_{s}\" -> \"n_{d}\" [label={}, color={color}];\n",
+                json_escape(ss),
+                json_escape(ds),
+                json_escape(&format!("{rs} ({:.2})", e.weight)),
+            ));
+            json_edges.push(format!(
+                "{{\"src_id\":\"{s}\",\"src\":{},\"rel_id\":\"{r}\",\"rel\":{},\"dst_id\":\"{d}\",\"dst\":{},\"topology\":{},\"weight\":{:.3},\"confidence\":{:.2},\"reinforcement\":{},\"grounding\":{:.2},\"plausibility\":{pl:.3}}}",
+                json_escape(ss),
+                json_escape(rs),
+                json_escape(ds),
+                json_escape(topo),
+                e.weight,
+                e.confidence,
+                e.reinforcement,
+                e.grounding
+            ));
+        }
+        dot.push_str("}\n");
+
+        let mut json_staged = Vec::new();
+        for se in staging.edges.values() {
+            let ss = codec.decode(se.src).unwrap_or("?");
+            let rs = codec.decode(se.rel).unwrap_or("rel");
+            let ds = codec.decode(se.dst).unwrap_or("?");
+            let sp: Vec<&str> = se.speakers.iter().filter_map(|id| codec.decode(*id)).collect();
+            json_staged.push(format!(
+                "{{\"src\":{},\"rel\":{},\"dst\":{},\"mentions\":{},\"promoted\":{},\"speakers\":{}}}",
+                json_escape(ss),
+                json_escape(rs),
+                json_escape(ds),
+                se.mentions,
+                se.promoted,
+                json_escape(&sp.join(","))
+            ));
+        }
+
+        let mut file_subgraphs_tsv = String::from(
+            "# FORMAT euglena_file_subgraphs v1\n# FILE_EDGE\tfile_path\tsrc_id\tsrc\trel\tdst_id\tdst\tweight\tplausibility\n# DELTA_EDGE\tfile_path\trev\top\tsrc\trel\tdst\n",
+        );
+        let mut deltas_tsv = String::from(
+            "# FORMAT euglena_graph_deltas v1\n# FILE_DELTA\tfile_path\trev\tts_ms\tsha256\tadded_clauses\tremoved_clauses\tadded_edges\tremoved_edges\tdelta_concepts\n",
+        );
+        let mut json_fgraphs = Vec::new();
+        for fk in files.values() {
+            let mut f_edges_json = Vec::new();
+            for (&(s, r, d), &w) in &fk.edges_weight {
+                let ss = codec.decode(s).unwrap_or("?");
+                let rs = codec.decode(r).unwrap_or("rel");
+                let ds = codec.decode(d).unwrap_or("?");
+                let pl = manifold.transe_plausibility(s, r, d);
+                file_subgraphs_tsv.push_str(&format!(
+                    "FILE_EDGE\t{}\t{s}\t{}\t{}\t{d}\t{}\t{w:.3}\t{pl:.3}\n",
+                    sanitize_tsv_field(&fk.path),
+                    sanitize_tsv_field(ss),
+                    sanitize_tsv_field(rs),
+                    sanitize_tsv_field(ds)
+                ));
+                f_edges_json.push(format!(
+                    "{{\"src\":{},\"rel\":{},\"dst\":{},\"weight\":{w:.3},\"plausibility\":{pl:.3}}}",
+                    json_escape(ss),
+                    json_escape(rs),
+                    json_escape(ds)
+                ));
+            }
+            let mut f_deltas_json = Vec::new();
+            for delta in &fk.deltas {
+                let added_dec: Vec<String> = delta.added_clauses.iter().map(|seq| codec.decode_clause(seq)).collect();
+                let removed_dec: Vec<String> = delta.removed_clauses.iter().map(|seq| codec.decode_clause(seq)).collect();
+                deltas_tsv.push_str(&format!(
+                    "FILE_DELTA\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    sanitize_tsv_field(&fk.path),
+                    delta.revision,
+                    delta.ts_ms,
+                    sanitize_tsv_field(&delta.sha256),
+                    sanitize_tsv_field(&added_dec.join(" | ")),
+                    sanitize_tsv_field(&removed_dec.join(" | ")),
+                    delta.added_edges.len(),
+                    delta.removed_edges.len(),
+                    delta.vector_delta.len(),
+                ));
+                let add_j: Vec<String> = added_dec.iter().map(|s| json_escape(s)).collect();
+                let rem_j: Vec<String> = removed_dec.iter().map(|s| json_escape(s)).collect();
+                f_deltas_json.push(format!(
+                    "{{\"rev\":{},\"ts_ms\":{},\"sha256\":{},\"added_clauses\":[{}],\"removed_clauses\":[{}],\"added_edges\":{},\"removed_edges\":{},\"delta_concepts\":{}}}",
+                    delta.revision,
+                    delta.ts_ms,
+                    json_escape(&delta.sha256),
+                    add_j.join(","),
+                    rem_j.join(","),
+                    delta.added_edges.len(),
+                    delta.removed_edges.len(),
+                    delta.vector_delta.len(),
+                ));
+                for &(s, r, d) in &delta.added_edges {
+                    file_subgraphs_tsv.push_str(&format!(
+                        "DELTA_EDGE\t{}\t{}\tADD\t{}\t{}\t{}\n",
+                        sanitize_tsv_field(&fk.path),
+                        delta.revision,
+                        sanitize_tsv_field(codec.decode(s).unwrap_or("?")),
+                        sanitize_tsv_field(codec.decode(r).unwrap_or("rel")),
+                        sanitize_tsv_field(codec.decode(d).unwrap_or("?")),
+                    ));
+                }
+                for &(s, r, d) in &delta.removed_edges {
+                    file_subgraphs_tsv.push_str(&format!(
+                        "DELTA_EDGE\t{}\t{}\tDEL\t{}\t{}\t{}\n",
+                        sanitize_tsv_field(&fk.path),
+                        delta.revision,
+                        sanitize_tsv_field(codec.decode(s).unwrap_or("?")),
+                        sanitize_tsv_field(codec.decode(r).unwrap_or("rel")),
+                        sanitize_tsv_field(codec.decode(d).unwrap_or("?")),
+                    ));
+                }
+            }
+            json_fgraphs.push(format!(
+                "{{\"file\":{},\"revisions\":{},\"edges\":[{}],\"deltas\":[{}]}}",
+                json_escape(&fk.path),
+                fk.deltas.len(),
+                f_edges_json.join(","),
+                f_deltas_json.join(",")
+            ));
+        }
+
+        let graph_json = format!(
+            "{{\n  \"format\": \"euglena_graph_v1\",\n  \"node_count\": {},\n  \"edge_count\": {},\n  \"nodes\": [{}],\n  \"edges\": [{}],\n  \"staged_edges\": [{}],\n  \"file_subgraphs\": [{}]\n}}\n",
+            manifold.concepts.len(),
+            manifold.edges.len(),
+            json_nodes.join(","),
+            json_edges.join(","),
+            json_staged.join(","),
+            json_fgraphs.join(",")
+        );
+
+        Self {
+            nodes_tsv,
+            edges_tsv,
+            attributes_tsv,
+            deltas_tsv,
+            file_subgraphs_tsv,
+            graph_json,
+            graph_dot: dot,
+        }
+    }
+
+    pub fn write_atomic(&self, workspace_root: &Path) -> Result<(), String> {
+        let gdir = workspace_root.join("innerworld").join("graphs");
+        atomic_write(&gdir.join("nodes.tsv"), self.nodes_tsv.as_bytes())?;
+        atomic_write(&gdir.join("edges.tsv"), self.edges_tsv.as_bytes())?;
+        atomic_write(&gdir.join("attributes.tsv"), self.attributes_tsv.as_bytes())?;
+        atomic_write(&gdir.join("deltas.tsv"), self.deltas_tsv.as_bytes())?;
+        atomic_write(&gdir.join("file_subgraphs.tsv"), self.file_subgraphs_tsv.as_bytes())?;
+        atomic_write(&gdir.join("graph.json"), self.graph_json.as_bytes())?;
+        atomic_write(&gdir.join("graph.dot"), self.graph_dot.as_bytes())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StateRenderBuffers {
+    pub epoch: u64,
+    pub dictionary_state: String,
+    pub thoughts: String,
+    pub impressions: String,
+    pub sentiments: String,
+    pub interlocutors: String,
+    pub staging: String,
+    pub graphs: StructuredGraphFiles,
+}
+
+impl StateRenderBuffers {
+    pub fn write_atomic(&self, workspace_root: &Path) -> Result<(), String> {
+        let iw = workspace_root.join("innerworld");
+        atomic_write(&iw.join("dictionary_state.tsv"), self.dictionary_state.as_bytes())?;
+        atomic_write(&iw.join("thoughts.tsv"), self.thoughts.as_bytes())?;
+        atomic_write(&iw.join("impressions.tsv"), self.impressions.as_bytes())?;
+        atomic_write(&iw.join("sentiments.tsv"), self.sentiments.as_bytes())?;
+        atomic_write(&iw.join("interlocutors.tsv"), self.interlocutors.as_bytes())?;
+        atomic_write(&iw.join("staging.tsv"), self.staging.as_bytes())?;
+        self.graphs.write_atomic(workspace_root)
+    }
+
+    pub fn write_atomic_ordered(&self, workspace_root: &Path, gate: &Mutex<u64>) -> Result<bool, String> {
+        let mut last_written = gate.lock().map_err(|_| "write gate poisoned".to_string())?;
+        if self.epoch > 0 && self.epoch <= *last_written {
+            return Ok(false);
+        }
+        self.write_atomic(workspace_root)?;
+        *last_written = self.epoch;
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Closed-Loop Brain
+// ---------------------------------------------------------------------------
+
+pub struct EuglenaBrain {
+    pub codec: SurfaceCodec,
+    pub adn: AdnRules,
+    pub manifold: KnowledgeManifold,
+    pub index: InvertedConceptIndex,
+    pub observer: PredictiveObserver,
+    pub agency: SelfAgencyModel,
+    pub affect: AffectPAD,
+    pub intero: InteroceptiveState,
+    pub arbitrator: DriveArbitrator,
+    pub last_mode: DriveMode,
+    pub morals: TemperamentAndMorals,
+    pub staging: StagingMemory,
+    pub actors: BTreeMap<ActorId, ActorProfile>,
+    pub target_sentiments: BTreeMap<u64, AffectPAD>,
+    pub target_impressions: BTreeMap<u64, ImpressionMetric>,
+    pub thoughts: Vec<ThoughtMetric>,
+    pub quarantined_noise: BTreeSet<ConceptId>,
+    pub tentative_concepts: BTreeSet<ConceptId>,
+    pub files: BTreeMap<u64, FileKnowledge>,
+    pub path_to_file_id: BTreeMap<String, u64>,
+    pub interactions: Vec<InteractionRecord>,
+    pub known_rag_exts: BTreeSet<String>,
+    pub tools: ToolRegistry,
+    pub dirty_for_analysis: bool,
+    pub state_epoch: u64,
+    pub write_gate: Arc<Mutex<u64>>,
+}
+
+impl Default for EuglenaBrain {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EuglenaBrain {
+    pub fn new() -> Self {
+        let mut b = Self {
+            codec: SurfaceCodec::new(),
+            adn: AdnRules::defaults(),
+            manifold: KnowledgeManifold::default(),
+            index: InvertedConceptIndex::default(),
+            observer: PredictiveObserver::default(),
+            agency: SelfAgencyModel::default(),
+            affect: AffectPAD::default(),
+            intero: InteroceptiveState::default(),
+            arbitrator: DriveArbitrator::default(),
+            last_mode: DriveMode::ConserveStable,
+            morals: TemperamentAndMorals::default(),
+            staging: StagingMemory::default(),
+            actors: BTreeMap::new(),
+            target_sentiments: BTreeMap::new(),
+            target_impressions: BTreeMap::new(),
+            thoughts: Vec::new(),
+            quarantined_noise: BTreeSet::new(),
+            tentative_concepts: BTreeSet::new(),
+            files: BTreeMap::new(),
+            path_to_file_id: BTreeMap::new(),
+            interactions: Vec::new(),
+            known_rag_exts: ["txt", "md", "rs", "toml", "json", "csv", "py", "c", "h", "log"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            tools: ToolRegistry::default(),
+            dirty_for_analysis: false,
+            state_epoch: 1,
+            write_gate: Arc::new(Mutex::new(0)),
+        };
+        b.seed_defaults();
+        b
+    }
+
+    pub fn with_workspace(root: &Path) -> Self {
+        let mut b = Self::new();
+        b.tools = ToolRegistry::discover(root);
+        let adn_file = root.join("adn").join("morphemes-and-composition.tsv");
+        if adn_file.exists() {
+            if let Ok(words) = b.adn.load_tsv(&adn_file) {
+                for w in words {
+                    b.codec.intern_concept(&w, PartOfSpeech::Unknown);
+                }
+            }
+        }
+        let state_file = root.join("innerworld").join("dictionary_state.tsv");
+        if state_file.exists() {
+            let _ = b.load_snapshot(&state_file);
+        }
+        let world_file = root.join("outsideworld").join("world-ontology.tsv");
+        if world_file.exists() {
+            let _ = b.load_outsideworld_tsv(&world_file);
+        }
+        let staging_file = root.join("innerworld").join("staging.tsv");
+        if staging_file.exists() {
+            let _ = b.load_staging_tsv(&staging_file);
+        }
+        let inter_file = root.join("interactions").join("interactions.tsv");
+        if inter_file.exists() {
+            let _ = b.load_interactions_tsv(&inter_file);
+        }
+        b
+    }
+
+    fn seed_defaults(&mut self) {
+        use crate::math_core::RelTopology;
+        let ts = now_ms();
+        let prefixes: Vec<String> = self.adn.prefixes.keys().cloned().collect();
+        for p in prefixes {
+            self.register_concept_numeric(&p, PartOfSpeech::Prefix, GROUND_CANONICAL, ts);
+        }
+        for (phrase, pos) in [
+            ("operating system", PartOfSpeech::Noun),
+            ("artificial intelligence", PartOfSpeech::Noun),
+            ("neural network", PartOfSpeech::Noun),
+            ("knowledge graph", PartOfSpeech::Noun),
+            ("semantic vector", PartOfSpeech::Noun),
+            ("natural correction", PartOfSpeech::Noun),
+            ("self aware", PartOfSpeech::Adjective),
+            ("depends on", PartOfSpeech::Verb),
+            ("leads to", PartOfSpeech::Verb),
+            ("belongs to", PartOfSpeech::Verb),
+            ("is a", PartOfSpeech::Relation),
+            ("derived_from", PartOfSpeech::Relation),
+            ("conscience", PartOfSpeech::Noun),
+            ("aware", PartOfSpeech::Adjective),
+            ("table", PartOfSpeech::Noun),
+            ("stone", PartOfSpeech::Noun),
+        ] {
+            self.register_concept_numeric(phrase, pos, GROUND_CANONICAL, ts);
+        }
+        for w in [
+            "is", "are", "was", "were", "has", "have", "had", "reads", "read", "writes", "write",
+            "watches", "watch", "sleeps", "sleep", "wakes", "wake", "learns", "learn", "creates",
+            "create", "connects", "connect", "causes", "cause", "maximizes", "minimizes", "stores",
+            "store", "contains", "contain", "defines", "define", "represents", "represent",
+        ] {
+            self.register_concept_numeric(w, PartOfSpeech::Verb, GROUND_CANONICAL, ts);
+        }
+        for w in ["i", "you", "he", "she", "it", "we", "they", "who", "what", "which"] {
+            self.register_concept_numeric(w, PartOfSpeech::Pronoun, GROUND_CANONICAL, ts);
+        }
+        for w in ["in", "on", "at", "by", "with", "from", "to", "for", "of", "into", "between"] {
+            self.register_concept_numeric(w, PartOfSpeech::Preposition, GROUND_CANONICAL, ts);
+        }
+        for w in ["and", "or", "but", "then", "if", "when", "because", "while"] {
+            self.register_concept_numeric(w, PartOfSpeech::Conjunction, GROUND_CANONICAL, ts);
+        }
+        for (w, pos) in [
+            ("changed", PartOfSpeech::Verb),
+            ("change", PartOfSpeech::Noun),
+            ("diff", PartOfSpeech::Noun),
+            ("delta", PartOfSpeech::Noun),
+            ("modified", PartOfSpeech::Verb),
+            ("updated", PartOfSpeech::Verb),
+        ] {
+            self.register_concept_numeric(w, pos, GROUND_CANONICAL, ts);
+        }
+        for (rel, topo) in [
+            ("is a", RelTopology::Taxonomic),
+            ("belongs to", RelTopology::Taxonomic),
+            ("causes", RelTopology::Causal),
+            ("leads to", RelTopology::Causal),
+            ("extinguishes", RelTopology::Causal),
+            ("nourishes", RelTopology::Causal),
+            ("signals", RelTopology::Causal),
+            ("wakes", RelTopology::Causal),
+            ("triggers", RelTopology::Causal),
+            ("creates", RelTopology::Causal),
+            ("connects", RelTopology::Causal),
+            ("maximizes", RelTopology::Causal),
+            ("minimizes", RelTopology::Causal),
+            ("derived_from", RelTopology::Morphological),
+        ] {
+            let rid = self.register_concept_numeric(rel, PartOfSpeech::Relation, GROUND_CANONICAL, ts);
+            self.manifold.bind_relation_topology(rid, topo);
+        }
+        for (w, pos, vp) in [
+            ("thanks", PartOfSpeech::Noun, 0.30f32),
+            ("good", PartOfSpeech::Adjective, 0.25),
+            ("great", PartOfSpeech::Adjective, 0.30),
+            ("learn", PartOfSpeech::Verb, 0.22),
+            ("trust", PartOfSpeech::Noun, 0.28),
+            ("harmony", PartOfSpeech::Noun, 0.30),
+            ("harmonizes", PartOfSpeech::Verb, 0.28),
+            ("help", PartOfSpeech::Verb, 0.22),
+            ("love", PartOfSpeech::Verb, 0.35),
+            ("safety", PartOfSpeech::Noun, 0.25),
+            ("error", PartOfSpeech::Noun, -0.32),
+            ("fail", PartOfSpeech::Verb, -0.30),
+            ("wrong", PartOfSpeech::Adjective, -0.28),
+            ("broken", PartOfSpeech::Adjective, -0.30),
+            ("noise", PartOfSpeech::Noun, -0.25),
+            ("pain", PartOfSpeech::Noun, -0.30),
+            ("bad", PartOfSpeech::Adjective, -0.28),
+            ("stop", PartOfSpeech::Verb, -0.20),
+            ("conflict", PartOfSpeech::Noun, -0.28),
+            ("danger", PartOfSpeech::Noun, -0.32),
+        ] {
+            let cid = self.register_concept_numeric(w, pos, GROUND_CANONICAL, ts);
+            if let Some(nc) = self.manifold.concepts.get_mut(&cid) {
+                nc.valence_prior = vp;
+            }
+        }
+    }
+
+    pub fn record_thought(&mut self, kind_code: u16, confidence: f32, target_id: u64, aux_id: u64, metric_a: f32, metric_b: f32) {
+        self.thoughts.push(ThoughtMetric {
+            ts_ms: now_ms(),
+            kind_code,
+            confidence,
+            target_id,
+            aux_id,
+            metric_a,
+            metric_b,
+        });
+        if self.thoughts.len() > 2048 {
+            let drain = self.thoughts.len() - 2048;
+            self.thoughts.drain(..drain);
+        }
+    }
+
+    pub fn register_concept_numeric(&mut self, surface: &str, pos: PartOfSpeech, grounding: f32, ts_ms: u128) -> ConceptId {
+        let id = self.codec.intern_concept(surface, pos);
+        let pos_s = pos.to_simplex();
+        let entry = self.manifold.concepts.entry(id).or_insert_with(|| NumericConcept {
+            id,
+            pos: pos_s,
+            grounding,
+            confidence: 0.0,
+            vec: Vec64::from_seed(id, 1.0),
+            frequency: 0,
+            last_ts_ms: ts_ms,
+            attrs: BTreeMap::new(),
+            valence_prior: 0.0,
+        });
+        entry.frequency = entry.frequency.saturating_add(1);
+        entry.last_ts_ms = entry.last_ts_ms.max(ts_ms);
+        if grounding > entry.grounding {
+            entry.grounding = grounding;
+            entry.pos = pos_s;
+        }
+        entry.recompute_confidence();
+        if grounding <= GROUND_NOISE + 0.01 {
+            self.quarantined_noise.insert(id);
+        } else if grounding < GROUND_COMPOSED - 0.01 {
+            self.tentative_concepts.insert(id);
+        } else {
+            self.quarantined_noise.remove(&id);
+            self.tentative_concepts.remove(&id);
+        }
+        id
+    }
+
+    fn blend_composed_vec(&mut self, cid: ConceptId, lid: ConceptId, rid: ConceptId) {
+        let lv = self.manifold.concepts.get(&lid).map(|c| c.vec).unwrap_or_else(|| Vec64::from_seed(lid, 1.0));
+        let rv = self.manifold.concepts.get(&rid).map(|c| c.vec).unwrap_or_else(|| Vec64::from_seed(rid, 1.0));
+        if let Some(c) = self.manifold.concepts.get_mut(&cid) {
+            c.vec.add_scaled(&lv, 0.35);
+            c.vec.add_scaled(&rv, 0.65);
+            c.vec.normalize();
+        }
+    }
+
+    fn try_compose_pair(&mut self, left: &str, right: &str, ts_ms: u128) -> Result<Option<ConceptId>, ConceptId> {
+        let l = normalize_surface(left);
+        let r = normalize_surface(right);
+        let lid = canonical_id(b"m:", &l);
+        let rid = canonical_id(b"m:", &r);
+        if let Some(&reason_id) = self.adn.compose_blocked.get(&(lid, rid)) {
+            return Err(reason_id);
+        }
+        if let Some(spec) = self.adn.compose_valid.get(&(lid, rid)).cloned() {
+            let cid = self.register_concept_numeric(&spec.combined, spec.pos, GROUND_COMPOSED, ts_ms);
+            let l_reg = self.register_concept_numeric(&l, PartOfSpeech::Prefix, GROUND_CANONICAL, ts_ms);
+            let r_reg = self.register_concept_numeric(&r, PartOfSpeech::Noun, GROUND_INFERRED, ts_ms);
+            let derived_rel = canonical_concept_id("derived_from", PartOfSpeech::Relation);
+            self.manifold.insert_edge(cid, derived_rel, l_reg, 0.6, GROUND_COMPOSED, ts_ms);
+            self.manifold.insert_edge(cid, derived_rel, r_reg, 1.0, GROUND_COMPOSED, ts_ms);
+            self.blend_composed_vec(cid, l_reg, r_reg);
+            return Ok(Some(cid));
+        }
+        if let Some(prule) = self.adn.prefixes.get(&l).cloned() {
+            if let Some((stem_id, stem_pos_e)) = self.codec.resolve_candidate(&r, false, false) {
+                if let Some(stem_pos) = self.manifold.concepts.get(&stem_id).map(|c| c.pos) {
+                    if AdnRules::check_prefix_pos(&prule, stem_pos) {
+                        let combined = format!("{l}{r}");
+                        let cid = self.register_concept_numeric(&combined, stem_pos_e, GROUND_COMPOSED, ts_ms);
+                        let l_reg = self.register_concept_numeric(&l, PartOfSpeech::Prefix, GROUND_CANONICAL, ts_ms);
+                        let derived_rel = canonical_concept_id("derived_from", PartOfSpeech::Relation);
+                        self.manifold.insert_edge(cid, derived_rel, l_reg, 0.6, GROUND_COMPOSED, ts_ms);
+                        self.manifold.insert_edge(cid, derived_rel, stem_id, 1.0, GROUND_COMPOSED, ts_ms);
+                        self.blend_composed_vec(cid, l_reg, stem_id);
+                        return Ok(Some(cid));
+                    } else {
+                        return Err(stem_id);
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn resolve_or_decompose_single(&mut self, word: &str, seen_verb: bool, seen_subject: bool, ts_ms: u128) -> ConceptId {
+        let norm = normalize_surface(word);
+        if let Some((id, _)) = self.codec.resolve_candidate(&norm, seen_verb, seen_subject) {
+            if let Some(c) = self.manifold.concepts.get_mut(&id) {
+                c.frequency = c.frequency.saturating_add(1);
+                c.last_ts_ms = c.last_ts_ms.max(ts_ms);
+                c.recompute_confidence();
+                return id;
+            }
+        }
+        let prefixes: Vec<String> = self.adn.prefixes.keys().cloned().collect();
+        for p in prefixes {
+            if norm.len() > p.len() + 2 && norm.starts_with(&p) {
+                let stem = &norm[p.len()..];
+                if let Some((stem_id, _)) = self.codec.resolve_candidate(stem, false, false) {
+                    if self.manifold.concepts.contains_key(&stem_id) {
+                        match self.try_compose_pair(&p, stem, ts_ms) {
+                            Ok(Some(cid)) => return cid,
+                            Err(reason_id) => {
+                                let bad = self.register_concept_numeric(&norm, PartOfSpeech::Unknown, GROUND_NOISE, ts_ms);
+                                self.record_thought(thought_code::ADN_BLOCK, 0.90, bad, reason_id, 1.0, 0.0);
+                                return bad;
+                            }
+                            Ok(None) => {}
+                        }
+                    }
+                }
+            }
+        }
+        let suffixes: Vec<_> = self.adn.suffixes.values().cloned().collect();
+        for suf in suffixes {
+            if norm.len() > suf.surface.len() + 2 && norm.ends_with(&suf.surface) {
+                let stem = &norm[..norm.len() - suf.surface.len()];
+                if let Some((stem_id, _)) = self.codec.resolve_candidate(stem, false, false) {
+                    if let Some(stem_pos) = self.manifold.concepts.get(&stem_id).map(|c| c.pos) {
+                        if AdnRules::check_suffix_pos(&suf, stem_pos) {
+                            let cid = self.register_concept_numeric(&norm, suf.target_pos, GROUND_COMPOSED, ts_ms);
+                            let derived_rel = canonical_concept_id("derived_from", PartOfSpeech::Relation);
+                            self.manifold.insert_edge(cid, derived_rel, stem_id, 1.0, GROUND_COMPOSED, ts_ms);
+                            return cid;
+                        }
+                    }
+                }
+            }
+        }
+        let np = noise_probability(&norm);
+        if np >= 0.50 {
+            let cid = self.register_concept_numeric(&norm, PartOfSpeech::Unknown, GROUND_NOISE, ts_ms);
+            self.record_thought(thought_code::NOISE_QUARANTINE, 0.15, cid, 0, np, 0.0);
+            cid
+        } else {
+            let pos = infer_pos_fallback(&norm);
+            let cid = self.register_concept_numeric(&norm, pos, GROUND_INFERRED, ts_ms);
+            self.record_thought(thought_code::UNKNOWN_INFERRED, 0.55, cid, 0, np, 1.0);
+            cid
+        }
+    }
+
+    pub fn encode_clauses(&mut self, text: &str, stage_actor: Option<(ActorId, u128, bool, bool)>) -> (Vec<EncodedClause>, usize, usize) {
+        let mut clauses = Vec::new();
+        let mut total_terms = 0usize;
+        let mut noise_terms = 0usize;
+        let ts_now = stage_actor.map(|x| x.1).unwrap_or_else(now_ms);
+
+        for raw_line in split_clauses(text) {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let inline_attrs = extract_inline_attrs(trimmed);
+            let words = lex_words(trimmed);
+            if words.is_empty() {
+                continue;
+            }
+            let mut raw_tokens: Vec<EncodedToken> = Vec::new();
+            let mut seen_verb = false;
+            let mut seen_subject = false;
+            let mut i = 0usize;
+            while i < words.len() {
+                let max_span = self.codec.max_phrase_words.min(words.len() - i);
+                let mut matched_span = None;
+                for span in (2..=max_span).rev() {
+                    let cand = words[i..i + span].join(" ");
+                    if let Some(&(cid, _)) = self.codec.multiword_phrases.get(&cand) {
+                        if let Some(nc) = self.manifold.concepts.get(&cid) {
+                            let pos = PartOfSpeech::from_index(nc.pos.argmax());
+                            matched_span = Some((span, cid, pos, nc.pos, if nc.grounding <= GROUND_NOISE + 0.01 { 0.9 } else { 0.0 }));
+                            break;
+                        }
+                    }
+                }
+                if let Some((span, cid, pos, simplex, ns)) = matched_span {
+                    total_terms += 1;
+                    if matches!(pos, PartOfSpeech::Verb | PartOfSpeech::Relation) {
+                        seen_verb = true;
+                    } else if pos.is_entity_like() {
+                        seen_subject = true;
+                    }
+                    raw_tokens.push(EncodedToken { concept_id: cid, pos, pos_simplex: simplex, noise_score: ns });
+                    i += span;
+                    continue;
+                }
+                if stage_actor.is_none() && i + 1 < words.len() {
+                    match self.try_compose_pair(&words[i], &words[i + 1], ts_now) {
+                        Ok(Some(cid)) => {
+                            let nc = self.manifold.concepts.get(&cid).unwrap();
+                            let simplex = nc.pos;
+                            let pos = PartOfSpeech::from_index(simplex.argmax());
+                            if matches!(pos, PartOfSpeech::Verb | PartOfSpeech::Relation) {
+                                seen_verb = true;
+                            } else if pos.is_entity_like() {
+                                seen_subject = true;
+                            }
+                            self.record_thought(thought_code::ADN_COMPOSE, 0.85, cid, 0, 1.0, 0.0);
+                            total_terms += 1;
+                            raw_tokens.push(EncodedToken { concept_id: cid, pos, pos_simplex: simplex, noise_score: 0.0 });
+                            i += 2;
+                            continue;
+                        }
+                        Err(reason_id) => {
+                            self.record_thought(thought_code::ADN_BLOCK, 0.90, reason_id, 0, 1.0, 0.0);
+                        }
+                        Ok(None) => {}
+                    }
+                }
+
+                let w = &words[i];
+                if !is_stopword(w) {
+                    total_terms += 1;
+                    if let Some((actor_id, ts_ms, allow_corr, record_staging)) = stage_actor {
+                        let norm = normalize_surface(w);
+                        let existing_hit = self
+                            .codec
+                            .resolve_candidate(&norm, seen_verb, seen_subject)
+                            .and_then(|(cid, cand_pos)| {
+                                self.manifold.concepts.get(&cid).map(|nc| (cid, cand_pos, nc.pos, nc.grounding))
+                            });
+                        if let Some((cid, cand_pos, pos_simplex, grounding)) = existing_hit {
+                            let ns = if grounding <= GROUND_NOISE + 0.01 { 0.95 } else { 0.0 };
+                            if ns >= 0.5 {
+                                noise_terms += 1;
+                            }
+                            if matches!(cand_pos, PartOfSpeech::Verb | PartOfSpeech::Relation) {
+                                seen_verb = true;
+                            } else if cand_pos.is_entity_like() {
+                                seen_subject = true;
+                            }
+                            raw_tokens.push(EncodedToken { concept_id: cid, pos: cand_pos, pos_simplex, noise_score: ns });
+                        } else {
+                            let np = noise_probability(&norm);
+                            let pos = if np >= 0.5 { PartOfSpeech::Unknown } else { infer_pos_fallback(&norm) };
+                            let cid = canonical_concept_id(&norm, pos);
+                            let simplex = pos.to_simplex();
+                            if np >= 0.5 {
+                                noise_terms += 1;
+                            }
+                            if matches!(pos, PartOfSpeech::Verb | PartOfSpeech::Relation) {
+                                seen_verb = true;
+                            } else if pos.is_entity_like() {
+                                seen_subject = true;
+                            }
+                            if record_staging {
+                                self.codec.intern_concept(&norm, pos);
+                                self.staging.record_concept(cid, simplex, np, actor_id, ts_ms, allow_corr);
+                            }
+                            raw_tokens.push(EncodedToken { concept_id: cid, pos, pos_simplex: simplex, noise_score: np });
+                        }
+                    } else {
+                        let cid = self.resolve_or_decompose_single(w, seen_verb, seen_subject, ts_now);
+                        let nc = self.manifold.concepts.get(&cid).unwrap();
+                        let pos = PartOfSpeech::from_index(nc.pos.argmax());
+                        if matches!(pos, PartOfSpeech::Verb | PartOfSpeech::Relation) {
+                            seen_verb = true;
+                        } else if pos.is_entity_like() {
+                            seen_subject = true;
+                        }
+                        let ns = if nc.grounding <= GROUND_NOISE + 0.01 { 0.95 } else { 0.0 };
+                        raw_tokens.push(EncodedToken { concept_id: cid, pos, pos_simplex: nc.pos, noise_score: ns });
+                    }
+                }
+                i += 1;
+            }
+            if raw_tokens.is_empty() {
+                continue;
+            }
+            let verb_pos = raw_tokens.iter().position(|t| matches!(t.pos, PartOfSpeech::Verb | PartOfSpeech::Relation));
+            let mut subject_ids = Vec::new();
+            let mut predicate_ids = Vec::new();
+            let mut object_ids = Vec::new();
+            for (idx, tok) in raw_tokens.iter().enumerate() {
+                match verb_pos {
+                    Some(vp) if idx < vp => {
+                        if tok.pos.is_entity_like() {
+                            subject_ids.push(tok.concept_id);
+                        }
+                    }
+                    Some(vp) if idx == vp => predicate_ids.push(tok.concept_id),
+                    Some(_) => {
+                        if tok.pos.is_entity_like() {
+                            object_ids.push(tok.concept_id);
+                        } else if tok.pos == PartOfSpeech::Verb {
+                            predicate_ids.push(tok.concept_id);
+                        }
+                    }
+                    None => {
+                        if tok.pos.is_entity_like() {
+                            subject_ids.push(tok.concept_id);
+                        }
+                    }
+                }
+            }
+            let mut edges = Vec::new();
+            if let Some(&pred_id) = predicate_ids.first() {
+                for &s in &subject_ids {
+                    for &o in &object_ids {
+                        edges.push((s, pred_id, o));
+                        if let Some((actor_id, ts_ms, allow_corr, record_staging)) = stage_actor {
+                            if record_staging {
+                                self.staging.record_edge(s, pred_id, o, actor_id, ts_ms, allow_corr);
+                            }
+                        } else {
+                            self.manifold.insert_edge(s, pred_id, o, 0.70, GROUND_COMPOSED, ts_now);
+                        }
+                    }
+                }
+            }
+            let mut encoded_attrs = Vec::new();
+            if stage_actor.is_none() && !inline_attrs.is_empty() {
+                if let Some(&subj) = subject_ids.first().or_else(|| object_ids.first()) {
+                    for (k, vals) in &inline_attrs {
+                        let rel_id = self.register_concept_numeric(k, PartOfSpeech::Relation, GROUND_CANONICAL, ts_now);
+                        for v in vals {
+                            let val_id = self.register_concept_numeric(v, PartOfSpeech::Noun, GROUND_COMPOSED, ts_now);
+                            encoded_attrs.push((subj, rel_id, val_id));
+                            edges.push((subj, rel_id, val_id));
+                            self.manifold.insert_edge(subj, rel_id, val_id, 0.90, GROUND_CANONICAL, ts_now);
+                            self.manifold.add_concept_attr(subj, rel_id, val_id);
+                        }
+                    }
+                }
+            }
+            let token_ids: Vec<ConceptId> = raw_tokens.iter().map(|t| t.concept_id).collect();
+            clauses.push(EncodedClause { token_ids, tokens: raw_tokens, subject_ids, predicate_ids, object_ids, edges, inline_attrs: encoded_attrs });
+        }
+        (clauses, total_terms, noise_terms)
+    }
+
+    fn vectorize_clauses(&self, clauses: &[EncodedClause]) -> HybridStateVector {
+        let mut weights: BTreeMap<ConceptId, f32> = BTreeMap::new();
+        for c in clauses {
+            let verb_pos = c.tokens.iter().position(|t| matches!(t.pos, PartOfSpeech::Verb | PartOfSpeech::Relation));
+            for (idx, tok) in c.tokens.iter().enumerate() {
+                let role_w = match verb_pos {
+                    Some(vp) if idx < vp => if tok.pos.is_entity_like() { 1.50 } else { 0.85 },
+                    Some(vp) if idx == vp => 1.35,
+                    Some(_) => if tok.pos.is_entity_like() { 1.25 } else { 0.85 },
+                    None => if tok.pos.is_entity_like() { 1.50 } else { 0.85 },
+                };
+                let ground_w = self.manifold.concepts.get(&tok.concept_id).map(|nc| nc.grounding).unwrap_or(if tok.noise_score >= 0.5 { GROUND_NOISE } else { 0.40 });
+                *weights.entry(tok.concept_id).or_insert(0.0) += role_w * ground_w;
+            }
+            for &(_, r_id, v_id) in &c.inline_attrs {
+                *weights.entry(r_id).or_insert(0.0) += 1.15;
+                *weights.entry(v_id).or_insert(0.0) += 1.15;
+            }
+        }
+        HybridStateVector::from_weighted_concepts(weights, &self.manifold.concepts)
+    }
+
+    fn collect_edge_map(clauses: &[EncodedClause]) -> BTreeMap<(ConceptId, RelationId, ConceptId), f32> {
+        let mut map = BTreeMap::new();
+        for c in clauses {
+            for &e in &c.edges {
+                *map.entry(e).or_insert(0.0) += 1.0;
+            }
+        }
+        map
+    }
+
+    pub fn load_outsideworld_tsv(&mut self, path: &Path) -> Result<usize, String> {
+        let content = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let ts = now_ms();
+        let mut loaded = 0usize;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            match cols.first().copied() {
+                Some("CONCEPT") if cols.len() >= 4 => {
+                    let pos = PartOfSpeech::from_str(cols[2]);
+                    self.register_concept_numeric(cols[1], pos, GROUND_CANONICAL, ts);
+                    loaded += 1;
+                }
+                Some("REL") if cols.len() >= 4 => {
+                    let s = self.register_concept_numeric(cols[1], PartOfSpeech::Noun, GROUND_CANONICAL, ts);
+                    let r = self.register_concept_numeric(cols[2], PartOfSpeech::Relation, GROUND_CANONICAL, ts);
+                    let o = self.register_concept_numeric(cols[3], PartOfSpeech::Noun, GROUND_CANONICAL, ts);
+                    self.manifold.insert_edge(s, r, o, 1.0, GROUND_CANONICAL, ts);
+                    loaded += 1;
+                }
+                Some("ATTR") if cols.len() >= 4 => {
+                    let s = self.register_concept_numeric(cols[1], PartOfSpeech::Noun, GROUND_CANONICAL, ts);
+                    let r = self.register_concept_numeric(cols[2], PartOfSpeech::Relation, GROUND_CANONICAL, ts);
+                    for v in cols[3].split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let o = self.register_concept_numeric(v, PartOfSpeech::Noun, GROUND_CANONICAL, ts);
+                        self.manifold.insert_edge(s, r, o, 0.95, GROUND_CANONICAL, ts);
+                        self.manifold.add_concept_attr(s, r, o);
+                    }
+                    loaded += 1;
+                }
+                _ => {}
+            }
+        }
+        self.record_thought(thought_code::WORLD_LOADED, 1.0, 0, 0, loaded as f32, 0.0);
+        Ok(loaded)
+    }
+
+    fn serialize_clause_seqs(seqs: &[Vec<ConceptId>]) -> String {
+        seqs.iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(","))
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    fn parse_clause_seqs(s: &str) -> Vec<Vec<ConceptId>> {
+        s.split(';')
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(|c| c.split(',').filter_map(|id| id.trim().parse::<ConceptId>().ok()).collect::<Vec<_>>())
+            .filter(|v| !v.is_empty())
+            .collect()
+    }
+
+    fn serialize_edge_triples(edges: &[(ConceptId, RelationId, ConceptId)]) -> String {
+        edges.iter().map(|(s, r, d)| format!("{s}:{r}:{d}")).collect::<Vec<_>>().join(";")
+    }
+
+    fn parse_edge_triples(s: &str) -> Vec<(ConceptId, RelationId, ConceptId)> {
+        s.split(';')
+            .filter_map(|part| {
+                let mut it = part.trim().split(':');
+                Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+            })
+            .collect()
+    }
+
+    fn serialize_vec_delta(vd: &BTreeMap<ConceptId, f32>) -> String {
+        vd.iter().map(|(cid, w)| format!("{cid}:{w:.4}")).collect::<Vec<_>>().join(";")
+    }
+
+    fn parse_vec_delta(s: &str) -> BTreeMap<ConceptId, f32> {
+        let mut out = BTreeMap::new();
+        for part in s.split(';') {
+            let mut it = part.trim().split(':');
+            if let (Some(k), Some(v)) = (it.next(), it.next()) {
+                if let (Ok(cid), Ok(w)) = (k.parse::<ConceptId>(), v.parse::<f32>()) {
+                    out.insert(cid, w);
+                }
+            }
+        }
+        out
+    }
+
+    fn hydrate_clause_from_ids(&self, token_ids: &[ConceptId]) -> EncodedClause {
+        let tokens: Vec<EncodedToken> = token_ids
+            .iter()
+            .map(|&cid| {
+                if let Some(nc) = self.manifold.concepts.get(&cid) {
+                    let pos = PartOfSpeech::from_index(nc.pos.argmax());
+                    let ns = if nc.grounding <= GROUND_NOISE + 0.01 { 0.95 } else { 0.0 };
+                    EncodedToken { concept_id: cid, pos, pos_simplex: nc.pos, noise_score: ns }
+                } else {
+                    let pos = PartOfSpeech::Noun;
+                    EncodedToken { concept_id: cid, pos, pos_simplex: pos.to_simplex(), noise_score: 0.0 }
+                }
+            })
+            .collect();
+        let verb_pos = tokens.iter().position(|t| matches!(t.pos, PartOfSpeech::Verb | PartOfSpeech::Relation));
+        let mut subject_ids = Vec::new();
+        let mut predicate_ids = Vec::new();
+        let mut object_ids = Vec::new();
+        for (idx, tok) in tokens.iter().enumerate() {
+            match verb_pos {
+                Some(vp) if idx < vp => {
+                    if tok.pos.is_entity_like() {
+                        subject_ids.push(tok.concept_id);
+                    }
+                }
+                Some(vp) if idx == vp => predicate_ids.push(tok.concept_id),
+                Some(_) => {
+                    if tok.pos.is_entity_like() {
+                        object_ids.push(tok.concept_id);
+                    } else if tok.pos == PartOfSpeech::Verb {
+                        predicate_ids.push(tok.concept_id);
+                    }
+                }
+                None => {
+                    if tok.pos.is_entity_like() {
+                        subject_ids.push(tok.concept_id);
+                    }
+                }
+            }
+        }
+        let mut edges = Vec::new();
+        if let Some(&pred_id) = predicate_ids.first() {
+            for &s in &subject_ids {
+                for &o in &object_ids {
+                    edges.push((s, pred_id, o));
+                }
+            }
+        }
+        EncodedClause { token_ids: token_ids.to_vec(), tokens, subject_ids, predicate_ids, object_ids, edges, inline_attrs: Vec::new() }
+    }
+
+    pub fn load_snapshot(&mut self, path: &Path) -> Result<usize, String> {
+        let content = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if !content.contains("# FORMAT euglena_math_state v3") && !content.contains("# FORMAT euglena_state v2") {
+            return Ok(0);
+        }
+        let ts = now_ms();
+        let mut loaded = 0usize;
+        let mut pending_raw_clauses: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        let mut pending_seq_clauses: BTreeMap<u64, Vec<Vec<ConceptId>>> = BTreeMap::new();
+        let mut pending_deltas: BTreeMap<u64, Vec<FileDelta>> = BTreeMap::new();
+        let mut pending_files: Vec<(u64, u32, String, f32, f32, String)> = Vec::new();
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            match cols.first().copied() {
+                Some("DICT") if cols.len() >= 5 => {
+                    let pos = PartOfSpeech::from_str(cols[2]);
+                    let grounding = match cols[3] {
+                        "Canonical" => GROUND_CANONICAL,
+                        "Composed" => GROUND_COMPOSED,
+                        "InferredContext" => GROUND_INFERRED,
+                        "UnresolvedNoise" => GROUND_NOISE,
+                        other => other.parse::<f32>().unwrap_or(GROUND_INFERRED),
+                    };
+                    self.register_concept_numeric(cols[4], pos, grounding, ts);
+                    loaded += 1;
+                }
+                Some("DICT_LINK") if cols.len() >= 5 => {
+                    let s = cols[1].parse::<ConceptId>().ok().or_else(|| self.codec.resolve_candidate(cols[1], false, false).map(|(id, _)| id)).unwrap_or_else(|| canonical_concept_id(cols[1], PartOfSpeech::Noun));
+                    let r = self.register_concept_numeric(cols[2], PartOfSpeech::Relation, GROUND_INFERRED, ts);
+                    let d = cols[3].parse::<ConceptId>().ok().or_else(|| self.codec.resolve_candidate(cols[3], true, true).map(|(id, _)| id)).unwrap_or_else(|| canonical_concept_id(cols[3], PartOfSpeech::Noun));
+                    let w = cols[4].parse::<f32>().unwrap_or(0.5);
+                    if self.manifold.concepts.contains_key(&s) && self.manifold.concepts.contains_key(&d) {
+                        self.manifold.insert_edge_snapshot(s, r, d, w, GROUND_INFERRED, ts);
+                        loaded += 1;
+                    }
+                }
+                Some("NODE_ATTR") if cols.len() >= 4 => {
+                    if let (Ok(cid), Ok(rel_id)) = (cols[1].parse::<ConceptId>(), cols[2].parse::<RelationId>()) {
+                        for val_s in cols[3].split(',').map(str::trim).filter(|v| !v.is_empty()) {
+                            if let Ok(vid) = val_s.parse::<ConceptId>() {
+                                self.manifold.add_concept_attr(cid, rel_id, vid);
+                            }
+                        }
+                        loaded += 1;
+                    }
+                }
+                Some("FILE_META") if cols.len() >= 7 => {
+                    if let Ok(fid) = cols[1].parse::<u64>() {
+                        pending_files.push((fid, cols[2].parse().unwrap_or(1), cols[3].to_string(), cols[4].parse().unwrap_or(0.0), cols[5].parse().unwrap_or(0.0), cols[6].to_string()));
+                    }
+                }
+                Some("FILE_CLAUSE_SEQ") if cols.len() >= 3 => {
+                    if let Ok(fid) = cols[1].parse::<u64>() {
+                        let seq: Vec<ConceptId> = cols[2].split(',').filter_map(|s| s.trim().parse::<ConceptId>().ok()).collect();
+                        if !seq.is_empty() {
+                            pending_seq_clauses.entry(fid).or_default().push(seq);
+                        }
+                    }
+                }
+                Some("FILE_CLAUSE") if cols.len() >= 3 => {
+                    if let Ok(fid) = cols[1].parse::<u64>() {
+                        pending_raw_clauses.entry(fid).or_default().push(cols[2].to_string());
+                    }
+                }
+                Some("FILE_DELTA") if cols.len() >= 10 => {
+                    if let Ok(fid) = cols[1].parse::<u64>() {
+                        pending_deltas.entry(fid).or_default().push(FileDelta {
+                            revision: cols[2].parse().unwrap_or(1),
+                            ts_ms: cols[3].parse().unwrap_or(ts),
+                            sha256: cols[4].to_string(),
+                            added_clauses: Self::parse_clause_seqs(cols[5]),
+                            removed_clauses: Self::parse_clause_seqs(cols[6]),
+                            added_edges: Self::parse_edge_triples(cols[7]),
+                            removed_edges: Self::parse_edge_triples(cols[8]),
+                            vector_delta: Self::parse_vec_delta(cols[9]),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (fid, rev, sha, surp, eff, fpath) in pending_files {
+            let mut clause_seqs = pending_seq_clauses.remove(&fid).unwrap_or_default();
+            let mut enc_all = Vec::new();
+            if !clause_seqs.is_empty() {
+                for seq in &clause_seqs {
+                    enc_all.push(self.hydrate_clause_from_ids(seq));
+                }
+            } else {
+                let raw_clauses = pending_raw_clauses.remove(&fid).unwrap_or_default();
+                let dummy_actor = self.codec.intern_actor("__hydrate__");
+                for cl in &raw_clauses {
+                    let (mut parsed, _, _) = self.encode_clauses(cl, Some((dummy_actor, ts, false, false)));
+                    for ec in &parsed {
+                        clause_seqs.push(ec.token_ids.clone());
+                    }
+                    enc_all.append(&mut parsed);
+                }
+            }
+            let blob = self.vectorize_clauses(&enc_all);
+            let edges_w = Self::collect_edge_map(&enc_all);
+            self.index.index_entity(fid, &blob.sparse);
+            self.codec.id_to_surface.entry(fid).or_insert_with(|| fpath.clone());
+            self.path_to_file_id.insert(fpath.clone(), fid);
+            let deltas = pending_deltas.remove(&fid).unwrap_or_else(|| {
+                (0..rev)
+                    .map(|r| FileDelta { revision: r + 1, ts_ms: ts, sha256: sha.clone(), added_clauses: Vec::new(), removed_clauses: Vec::new(), added_edges: Vec::new(), removed_edges: Vec::new(), vector_delta: BTreeMap::new() })
+                    .collect()
+            });
+            self.files.insert(fid, FileKnowledge {
+                file_id: fid,
+                path: fpath,
+                interpreter: FileInterpreter::KnownRagText { format: "md".into() },
+                latest_sha256: sha,
+                clause_seqs,
+                encoded_clauses: enc_all,
+                blob,
+                edges_weight: edges_w,
+                deltas,
+                surprise: surp,
+                efficiency: eff,
+            });
+            loaded += 1;
+        }
+        if loaded > 0 {
+            self.record_thought(thought_code::SNAPSHOT_LOADED, 0.95, 0, 0, loaded as f32, 0.0);
+        }
+        Ok(loaded)
+    }
+
+    pub fn load_staging_tsv(&mut self, path: &Path) -> Result<usize, String> {
+        let content = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let mut loaded = 0usize;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            match cols.first().copied() {
+                Some("STAGED_CONCEPT") if cols.len() >= 9 => {
+                    let surf = normalize_surface(cols[1]);
+                    let pos = PartOfSpeech::from_str(cols[2]);
+                    let cid = self.codec.intern_concept(&surf, pos);
+                    let speakers: BTreeSet<ActorId> = cols[8].split(',').map(str::trim).filter(|s| !s.is_empty()).map(|s| self.codec.intern_actor(s)).collect();
+                    let noise_score = cols[3].parse::<f32>().unwrap_or(if cols[3] == "true" { 0.95 } else { 0.0 });
+                    self.staging.concepts.insert(cid, crate::lexicon::StagedConceptEntry {
+                        concept_id: cid, pos: pos.to_simplex(), noise_score, speakers, mentions: cols[4].parse().unwrap_or(1), first_ts_ms: cols[5].parse().unwrap_or(0), last_ts_ms: cols[6].parse().unwrap_or(0), promoted: cols[7] == "true",
+                    });
+                    loaded += 1;
+                }
+                Some("STAGED_EDGE") if cols.len() >= 9 => {
+                    let s = self.codec.intern_concept(cols[1], PartOfSpeech::Unknown);
+                    let r = self.codec.intern_concept(cols[2], PartOfSpeech::Relation);
+                    let d = self.codec.intern_concept(cols[3], PartOfSpeech::Unknown);
+                    let speakers: BTreeSet<ActorId> = cols[8].split(',').map(str::trim).filter(|s| !s.is_empty()).map(|s| self.codec.intern_actor(s)).collect();
+                    self.staging.edges.insert((s, r, d), crate::lexicon::StagedEdgeEntry {
+                        src: s, rel: r, dst: d, speakers, mentions: cols[4].parse().unwrap_or(1), first_ts_ms: cols[5].parse().unwrap_or(0), last_ts_ms: cols[6].parse().unwrap_or(0), promoted: cols[7] == "true",
+                    });
+                    loaded += 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(loaded)
+    }
+
+    pub fn load_interactions_tsv(&mut self, path: &Path) -> Result<usize, String> {
+        let content = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let mut loaded = 0usize;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            if cols.first().copied() == Some("INTERACTION") && cols.len() >= 7 {
+                let ts_ms = cols[1].parse::<u128>().unwrap_or(0);
+                let actor_id = self.codec.intern_actor(cols[2]);
+                let question = cols[3].to_string();
+                let answer = cols[4].to_string();
+                let cids: Vec<ConceptId> = cols[5].split(',').filter_map(|s| s.trim().parse::<ConceptId>().ok()).collect();
+                let score = cols[6].parse::<f32>().unwrap_or(0.0);
+
+                let is_q = self.actors.get(&actor_id).map(|p| p.quarantined).unwrap_or(false);
+                let (q_clauses, total_terms, noise_terms) = self.encode_clauses(&question, Some((actor_id, ts_ms, !is_q, true)));
+                let q_token_ids: Vec<ConceptId> = q_clauses.iter().flat_map(|c| c.token_ids.iter().copied()).collect();
+                let q_blob = self.vectorize_clauses(&q_clauses);
+                let noise_ratio = if total_terms > 0 { noise_terms as f32 / total_terms as f32 } else { 0.0 };
+                let imp_pad = self.manifold.compute_affect_impulse(&q_token_ids, noise_ratio);
+
+                let prof = self.actors.entry(actor_id).or_insert_with(|| ActorProfile { actor_id, ..Default::default() });
+                prof.interactions_count += 1;
+                prof.last_seen_ms = prof.last_seen_ms.max(ts_ms);
+                let cur_pad = AffectPAD { valence: prof.pad_sentiment[0], arousal: prof.pad_sentiment[1], dominance: prof.pad_sentiment[2] }.blend(imp_pad, 0.30);
+                prof.pad_sentiment = [cur_pad.valence, cur_pad.arousal, cur_pad.dominance];
+                prof.total_mentions += total_terms;
+                prof.noise_mentions += noise_terms;
+                if prof.total_mentions >= 4 && (prof.noise_mentions as f32) / (prof.total_mentions as f32) >= 0.35 {
+                    prof.quarantined = true;
+                }
+                for (&cid, &w) in &q_blob.sparse {
+                    *prof.topic_weights.entry(cid).or_insert(0.0) += w;
+                }
+                self.interactions.push(InteractionRecord { ts_ms, actor_id, question, answer, concept_ids: cids, query_blob: q_blob, score, confidence: score });
+                loaded += 1;
+            }
+        }
+        self.promote_corroborated_staging();
+        if loaded > 0 {
+            self.dirty_for_analysis = true;
+        }
+        Ok(loaded)
+    }
+
+    pub fn ingest_file(&mut self, path: &Path) -> Result<IngestOutcome, String> {
+        let interp = FileMimeTool::identify_file(path, &self.known_rag_exts);
+        if let FileInterpreter::UnsupportedBinary { ref mime } = interp {
+            let fid = canonical_id(b"f:", &path.to_string_lossy());
+            self.record_thought(thought_code::NOISE_QUARANTINE, 0.25, fid, 0, 1.0, 0.0);
+            return Ok(IngestOutcome::SkippedBinary(mime.clone()));
+        }
+        let raw_bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let sha = sha256_hex(&raw_bytes);
+        let key = path.to_string_lossy();
+        let file_id = canonical_id(b"f:", &key);
+        if self.files.get(&file_id).map(|f| f.latest_sha256 == sha).unwrap_or(false) {
+            return Ok(IngestOutcome::UnchangedDuplicate);
+        }
+        let content = String::from_utf8(raw_bytes).map_err(|e| format!("utf8 decode {}: {e}", path.display()))?;
+        self.ingest_content(&key, interp, &content)
+    }
+
+    pub fn ingest_content(&mut self, key: &str, interp: FileInterpreter, content: &str) -> Result<IngestOutcome, String> {
+        let file_id = canonical_id(b"f:", key);
+        self.codec.id_to_surface.entry(file_id).or_insert_with(|| key.to_string());
+        let sha = sha256_hex(content.as_bytes());
+        if self.files.get(&file_id).map(|f| f.latest_sha256 == sha).unwrap_or(false) {
+            return Ok(IngestOutcome::UnchangedDuplicate);
+        }
+        let (parsed, total_terms, noise_terms) = self.encode_clauses(content, None);
+        let new_blob = self.vectorize_clauses(&parsed);
+        let new_edges = Self::collect_edge_map(&parsed);
+        let new_seqs: Vec<Vec<ConceptId>> = parsed.iter().map(|c| c.token_ids.clone()).collect();
+        let ts_ms = now_ms();
+
+        let noise_ratio = if total_terms > 0 { noise_terms as f32 / total_terms as f32 } else { 0.0 };
+        let sensory = SurfaceCodec::encode_sensory_stimulus(total_terms, new_edges.len(), noise_ratio, content.len());
+        let effort = (total_terms as f32).max(1.0) * 0.02;
+        self.intero.note_effort(effort);
+        let (_err, surprise, _gate) = self.observer.observe(&new_blob.dense, effort);
+        let efficiency = PredictiveObserver::intelligence_efficiency(sensory.weighted_salience(), effort, sensory.pain_interrupt());
+        self.affect = self.affect.blend(AffectPAD {
+            valence: 0.45 - 0.85 * noise_ratio,
+            arousal: (0.25 + 0.55 * surprise).clamp(0.0, 1.0),
+            dominance: (0.35 + 0.20 * efficiency.min(1.0) - 0.5 * noise_ratio).clamp(-1.0, 1.0),
+        }, self.morals.emotional_gain);
+
+        self.index.index_entity(file_id, &new_blob.sparse);
+
+        if let Some(prev) = self.files.get_mut(&file_id) {
+            let rev = (prev.deltas.len() as u32) + 1;
+            let old_set: BTreeSet<&[ConceptId]> = prev.clause_seqs.iter().map(Vec::as_slice).collect();
+            let new_set: BTreeSet<&[ConceptId]> = new_seqs.iter().map(Vec::as_slice).collect();
+            let added_clauses: Vec<Vec<ConceptId>> = new_set.difference(&old_set).map(|s| (*s).to_vec()).collect();
+            let removed_clauses: Vec<Vec<ConceptId>> = old_set.difference(&new_set).map(|s| (*s).to_vec()).collect();
+            let old_edges: BTreeSet<_> = prev.edges_weight.keys().copied().collect();
+            let new_ekeys: BTreeSet<_> = new_edges.keys().copied().collect();
+            let added_edges: Vec<_> = new_ekeys.difference(&old_edges).copied().collect();
+            let removed_edges: Vec<_> = old_edges.difference(&new_ekeys).copied().collect();
+            let vector_delta = new_blob.diff(&prev.blob);
+            let added_c = added_clauses.len();
+            let rem_c = removed_clauses.len();
+            let d_cnt = vector_delta.len();
+
+            prev.deltas.push(FileDelta { revision: rev, ts_ms, sha256: sha.clone(), added_clauses, removed_clauses, added_edges, removed_edges, vector_delta });
+            prev.latest_sha256 = sha;
+            prev.clause_seqs = new_seqs;
+            prev.encoded_clauses = parsed;
+            prev.blob = new_blob;
+            prev.edges_weight = new_edges;
+            prev.interpreter = interp;
+            prev.surprise = surprise;
+            prev.efficiency = efficiency;
+            self.state_epoch += 1;
+            self.dirty_for_analysis = true;
+            self.record_thought(thought_code::FILE_DELTA, 0.95, file_id, 0, surprise, efficiency);
+            return Ok(IngestOutcome::DeltaStored { revision: rev, added_clauses: added_c, removed_clauses: rem_c, delta_concepts: d_cnt });
+        }
+
+        let concept_count = new_blob.sparse.len();
+        let edge_count = new_edges.len();
+        let init_delta = FileDelta {
+            revision: 1,
+            ts_ms,
+            sha256: sha.clone(),
+            added_clauses: new_seqs.clone(),
+            removed_clauses: Vec::new(),
+            added_edges: new_edges.keys().copied().collect(),
+            removed_edges: Vec::new(),
+            vector_delta: new_blob.sparse.clone(),
+        };
+        self.path_to_file_id.insert(key.to_string(), file_id);
+        self.files.insert(file_id, FileKnowledge {
+            file_id, path: key.to_string(), interpreter: interp, latest_sha256: sha, clause_seqs: new_seqs, encoded_clauses: parsed, blob: new_blob, edges_weight: new_edges, deltas: vec![init_delta], surprise, efficiency,
+        });
+        self.state_epoch += 1;
+        self.dirty_for_analysis = true;
+        self.record_thought(thought_code::FILE_ADDED, 0.95, file_id, 0, surprise, efficiency);
+        Ok(IngestOutcome::Added { revision: 1, concepts: concept_count, edges: edge_count })
+    }
+
+    pub fn compare_meaning(&self, path_a: &str, path_b: &str) -> Option<(f32, f32, bool)> {
+        let a = self.files.get(&canonical_id(b"f:", path_a))?;
+        let b = self.files.get(&canonical_id(b"f:", path_b))?;
+        let vec_sim = a.blob.cosine(&b.blob);
+        let graph_sim = KnowledgeManifold::edge_jaccard(&a.edges_weight, &b.edges_weight);
+        Some((vec_sim, graph_sim, (0.70 * vec_sim + 0.30 * graph_sim) >= 0.65))
+    }
+
+    pub fn lookup_concept_id(&self, phrase: &str) -> Option<ConceptId> {
+        self.codec.resolve_candidate(phrase, false, false).and_then(|(id, _)| self.manifold.concepts.contains_key(&id).then_some(id))
+    }
+
+    pub fn lookup_concept_with_pos(&self, phrase: &str, pos: PartOfSpeech) -> Option<ConceptId> {
+        let id = canonical_concept_id(phrase, pos);
+        self.manifold.concepts.contains_key(&id).then_some(id)
+    }
+
+    pub fn promote_corroborated_staging(&mut self) -> Vec<String> {
+        let ts = now_ms();
+        let mut promoted_labels = Vec::new();
+        let doc_contains = |cid: ConceptId| -> bool { self.files.values().any(|fk| fk.blob.sparse.contains_key(&cid)) };
+
+        let ready_concepts: Vec<(ConceptId, PartOfSpeech)> = self
+            .staging
+            .concepts
+            .values()
+            .filter(|c| !c.promoted && c.noise_score < 0.50 && (c.speakers.len() >= 2 || doc_contains(c.concept_id)))
+            .map(|c| (c.concept_id, PartOfSpeech::from_index(c.pos.argmax())))
+            .collect();
+
+        for (cid, pos) in ready_concepts {
+            let label = if let Some(surf) = self.codec.decode(cid).map(str::to_string) {
+                self.register_concept_numeric(&surf, pos, GROUND_INFERRED, ts);
+                surf
+            } else {
+                let entry = self.manifold.concepts.entry(cid).or_insert_with(|| NumericConcept {
+                    id: cid, pos: pos.to_simplex(), grounding: GROUND_INFERRED, confidence: 0.0, vec: Vec64::from_seed(cid, 1.0), frequency: 1, last_ts_ms: ts, attrs: BTreeMap::new(), valence_prior: 0.0,
+                });
+                entry.recompute_confidence();
+                self.tentative_concepts.insert(cid);
+                format!("#{cid}")
+            };
+            if let Some(sc) = self.staging.concepts.get_mut(&cid) {
+                sc.promoted = true;
+            }
+            self.record_thought(thought_code::STAGING_PROMOTED, 0.75, cid, 0, 1.0, 0.0);
+            promoted_labels.push(label);
+        }
+
+        let ready_edges: Vec<(ConceptId, RelationId, ConceptId)> = self
+            .staging
+            .edges
+            .values()
+            .filter(|e| !e.promoted && e.speakers.len() >= 2)
+            .map(|e| (e.src, e.rel, e.dst))
+            .collect();
+        for (s, r, d) in ready_edges {
+            if self.manifold.concepts.contains_key(&s) && self.manifold.concepts.contains_key(&d) {
+                self.manifold.insert_edge(s, r, d, 0.35, GROUND_INFERRED, ts);
+                if let Some(se) = self.staging.edges.get_mut(&(s, r, d)) {
+                    se.promoted = true;
+                }
+                self.record_thought(thought_code::STAGING_PROMOTED, 0.70, s, d, 0.35, 0.0);
+            }
+        }
+        promoted_labels
+    }
+
+    pub fn rollback_interlocutor(&mut self, interlocutor: &str) -> usize {
+        let actor_id = self.codec.intern_actor(interlocutor);
+        let removed = self.staging.rollback_actor(actor_id);
+        let prof = self.actors.entry(actor_id).or_insert_with(|| ActorProfile { actor_id, ..Default::default() });
+        prof.quarantined = true;
+        self.target_sentiments.insert(actor_id, AffectPAD { valence: -0.60, arousal: 0.70, dominance: -0.30 });
+        self.record_thought(thought_code::ACTOR_QUARANTINED, 0.95, actor_id, 0, removed as f32, 0.0);
+        self.record_thought(thought_code::ACTOR_ROLLED_BACK, 0.95, actor_id, 0, removed as f32, 0.0);
+        self.state_epoch += 1;
+        self.dirty_for_analysis = true;
+        removed
+    }
+
+    /// Execute workspace tool observation inside moral veto, interoceptive power gate, and L1/L4/L6 efference feedback.
+    pub fn probe_workspace_tools_with_efference(
+        &mut self,
+        term: &str,
+        harm_risk: f32,
+        deception_risk: f32,
+        entropy_risk: f32,
+    ) -> Result<(f32, f32, Vec<String>), String> {
+        let ts = now_ms();
+        let norm_term = normalize_surface(term);
+        let action_id = canonical_id(b"act:", &norm_term);
+        let target_id = canonical_concept_id(&norm_term, PartOfSpeech::Unknown);
+        let predicted = self.manifold.concepts.get(&target_id).map(|c| c.vec).unwrap_or_else(|| Vec64::from_seed(target_id, 1.0));
+
+        if self.morals.violates(harm_risk, deception_risk, entropy_risk) {
+            let _ = self.agency.record_efference(action_id, target_id, predicted, Vec64::zero(), false, ts);
+            self.record_thought(thought_code::MORAL_VETO, 0.99, action_id, target_id, harm_risk, deception_risk);
+            self.affect = self.affect.blend(AffectPAD { valence: -0.45, arousal: 0.65, dominance: 0.35 }, 0.35);
+            self.state_epoch += 1;
+            self.dirty_for_analysis = true;
+            return Err("moral_veto: unsafe tool action rejected".to_string());
+        }
+
+        let (mode, _budget) = self.arbitrator.resolve(self.intero, self.affect.arousal, harm_risk);
+        self.last_mode = mode;
+        if mode == DriveMode::PreserveEnergy {
+            self.record_thought(thought_code::POWER_THROTTLED, 0.90, action_id, 0, self.intero.power_level, self.intero.fatigue);
+            return Err("power_throttled: low interoceptive energy reserve skipped external probe".to_string());
+        }
+
+        self.intero.note_effort(0.15);
+        let obs = self.tools.probe_term(term);
+        let mut summaries = Vec::with_capacity(obs.len());
+        let mut actual = Vec64::zero();
+        for o in obs {
+            let tool_actor = self.codec.intern_actor(&format!("tool:{}", o.tool_name));
+            for (s, r, dst) in &o.discovered_facts {
+                let sid = self.codec.intern_concept(s, PartOfSpeech::Noun);
+                let rid = self.codec.intern_concept(r, PartOfSpeech::Relation);
+                let did = self.codec.intern_concept(dst, PartOfSpeech::Noun);
+                self.staging.record_concept(sid, PartOfSpeech::Noun.to_simplex(), 0.0, tool_actor, ts, true);
+                self.staging.record_concept(did, PartOfSpeech::Noun.to_simplex(), 0.0, tool_actor, ts, true);
+                self.staging.record_edge(sid, rid, did, tool_actor, ts, true);
+                actual.add_scaled(&Vec64::from_seed(sid ^ did, 1.0), o.confidence);
+                self.record_thought(thought_code::TOOL_OBSERVATION, o.confidence, sid, did, 1.0, 0.0);
+            }
+            summaries.push(format!("[{}] {}", o.tool_name, o.summary));
+        }
+        actual.normalize();
+        let (err_l2, surprise) = self.agency.record_efference(action_id, target_id, predicted, actual, true, ts);
+        if surprise > 0.40 {
+            self.record_thought(thought_code::EFFERENCE_MISMATCH, 0.85, action_id, target_id, err_l2, surprise);
+        }
+        let promoted = self.promote_corroborated_staging();
+        let _ = self.observer.observe(&actual, 0.15);
+        self.affect = self.affect.blend(AffectPAD {
+            valence: if !promoted.is_empty() { 0.45 } else { 0.15 },
+            arousal: (0.25 + 0.50 * surprise).clamp(0.0, 1.0),
+            dominance: 0.30,
+        }, 0.25);
+        self.state_epoch += 1;
+        self.dirty_for_analysis = true;
+        Ok((err_l2, surprise, summaries))
+    }
+
+    pub fn probe_workspace_tools(&mut self, term: &str) -> Vec<String> {
+        self.probe_workspace_tools_with_efference(term, 0.0, 0.0, 0.0).map(|(_, _, s)| s).unwrap_or_default()
+    }
+
+    /// Execute pure numeric query -> arbitration -> map-reduce index -> coarse-to-fine chain.
+    pub fn evaluate_query_chain(
+        &mut self,
+        q_token_ids: &[ConceptId],
+        q_blob: &HybridStateVector,
+        q_edges: &BTreeMap<(ConceptId, RelationId, ConceptId), f32>,
+        noise_ratio: f32,
+        noise_hygiene: f32,
+    ) -> ReasoningChain {
+        let curiosity = (0.30 + self.observer.last_surprise * 0.45).clamp(0.0, 1.0);
+        let (mode, budget) = self.arbitrator.resolve(self.intero, curiosity, noise_ratio);
+        self.last_mode = mode;
+
+        if self.files.is_empty() {
+            return ReasoningChain {
+                mode,
+                target_file: None,
+                retrieval_score: 0.0,
+                confidence: 0.0,
+                stop_reason: StopReason::EmptyFrontier,
+                hops: Vec::new(),
+                attr_hits: Vec::new(),
+            };
+        }
+
+        let mut candidate_ids: Vec<u64> = self
+            .index
+            .map_reduce_candidates(&q_blob.sparse, budget.max_candidates)
+            .into_iter()
+            .map(|(fid, _)| fid)
+            .collect();
+        if candidate_ids.is_empty() {
+            candidate_ids = self.files.keys().copied().take(budget.max_candidates).collect();
+        }
+        let mut ranked: Vec<(f32, u64)> = candidate_ids
+            .iter()
+            .filter_map(|&fid| self.files.get(&fid).map(|fk| {
+                let v = q_blob.cosine(&fk.blob);
+                let g = KnowledgeManifold::edge_jaccard(q_edges, &fk.edges_weight);
+                ((0.75 * v + 0.25 * g) * noise_hygiene, fid)
+            }))
+            .collect();
+        ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        let Some(&(score, fid)) = ranked.first() else {
+            return ReasoningChain {
+                mode,
+                target_file: None,
+                retrieval_score: 0.0,
+                confidence: 0.0,
+                stop_reason: StopReason::EmptyFrontier,
+                hops: Vec::new(),
+                attr_hits: Vec::new(),
+            };
+        };
+
+        let mut seeds: Vec<ConceptId> = q_token_ids
+            .iter()
+            .copied()
+            .filter(|cid| self.manifold.concepts.contains_key(cid))
+            .collect();
+        if seeds.is_empty() {
+            if let Some(fk) = self.files.get(&fid) {
+                seeds.extend(fk.blob.sparse.keys().copied().take(4));
+            }
+        }
+        let budget_adj = SearchBudget { ..budget };
+        let (hops, attr_hits, graph_conf, stop_reason) =
+            self.manifold.traverse_coarse_to_fine(&seeds, &q_blob.dense, budget_adj, mode);
+
+        let mean_seed_conf = if seeds.is_empty() {
+            0.0
+        } else {
+            seeds.iter().filter_map(|id| self.manifold.concepts.get(id).map(|c| c.confidence)).sum::<f32>() / (seeds.len() as f32)
+        };
+        let confidence = ((0.45 * score.clamp(0.0, 1.0) + 0.35 * graph_conf + 0.20 * mean_seed_conf) * noise_hygiene).clamp(0.0, 1.0);
+
+        ReasoningChain {
+            mode,
+            target_file: Some(fid),
+            retrieval_score: score,
+            confidence,
+            stop_reason,
+            hops,
+            attr_hits,
+        }
+    }
+
+    pub fn ask_as(&mut self, interlocutor: &str, question: &str, interactions_log: Option<&Path>) -> String {
+        let speaker_norm = self.codec.intern_actor(interlocutor);
+        let speaker_label = self.codec.decode(speaker_norm).unwrap_or("anonymous").to_string();
+        let ts_ms = now_ms();
+
+        if let Some((claimed_opt, denied_opt)) = self.codec.detect_identity_utterance(question) {
+            let denied_matches = denied_opt == Some(speaker_norm);
+            let claimed_mismatch = claimed_opt.map(|c| c != speaker_norm).unwrap_or(false);
+            if denied_matches || claimed_mismatch {
+                self.record_thought(thought_code::IDENTITY_CONFLICT, 0.95, speaker_norm, 0, 1.0, -0.35);
+                self.affect = self.affect.blend(AffectPAD { valence: -0.15, arousal: 0.55, dominance: -0.20 }, 0.40);
+                self.state_epoch += 1;
+                self.dirty_for_analysis = true;
+                let note = if denied_matches {
+                    format!("identity_conflict: active speaker is `{speaker_label}`, denial recorded — use `/speaker <name>` to verify/switch identity")
+                } else {
+                    let claimed_lbl = claimed_opt.and_then(|id| self.codec.decode(id)).unwrap_or("?");
+                    format!("identity_mismatch: active speaker is `{speaker_label}`, utterance claims `{claimed_lbl}` — use `/speaker {claimed_lbl}` to switch")
+                };
+                if let Some(log_path) = interactions_log {
+                    let rec = InteractionRecord { ts_ms, actor_id: speaker_norm, question: question.to_string(), answer: note.clone(), concept_ids: Vec::new(), query_blob: HybridStateVector::default(), score: 0.0, confidence: 0.95 };
+                    let _ = Self::append_interaction_tsv(log_path, &speaker_label, &rec);
+                }
+                return note;
+            }
+        }
+
+        let is_quarantined = self.actors.get(&speaker_norm).map(|p| p.quarantined).unwrap_or(false);
+        let (q_clauses, total_terms, noise_terms) = self.encode_clauses(question, Some((speaker_norm, ts_ms, !is_quarantined, true)));
+        let q_token_ids: Vec<ConceptId> = q_clauses.iter().flat_map(|c| c.token_ids.iter().copied()).collect();
+        let q_blob = self.vectorize_clauses(&q_clauses);
+        let q_edges = Self::collect_edge_map(&q_clauses);
+        let noise_ratio = if total_terms > 0 { noise_terms as f32 / total_terms as f32 } else { 0.0 };
+        let noise_hygiene = if noise_ratio > 0.0 { (1.0 - 1.25 * noise_ratio).max(0.05) } else { 1.0 };
+        let impulse = self.manifold.compute_affect_impulse(&q_token_ids, noise_ratio);
+        let asking_diff = self.codec.delta_intent_score(&q_token_ids) >= 0.45;
+        self.intero.note_effort((total_terms as f32).max(1.0) * 0.01);
+
+        let mut best_prior: Option<(f32, f32, bool, usize)> = None;
+        for (idx, prev) in self.interactions.iter().enumerate() {
+            if self.actors.get(&prev.actor_id).map(|p| p.quarantined).unwrap_or(false) {
+                continue;
+            }
+            let raw_sim = q_blob.cosine(&prev.query_blob) * noise_hygiene;
+            let all_corroborated = !prev.concept_ids.is_empty() && prev.concept_ids.iter().all(|cid| self.manifold.concepts.contains_key(cid));
+            let trust_sim = if all_corroborated { raw_sim } else { raw_sim * 0.85 };
+            if trust_sim > 0.25 && best_prior.map(|(best_t, _, _, _)| trust_sim > best_t).unwrap_or(true) {
+                best_prior = Some((trust_sim, raw_sim, all_corroborated, idx));
+            }
+        }
+
+        let chain = self.evaluate_query_chain(&q_token_ids, &q_blob, &q_edges, noise_ratio, noise_hygiene);
+        let (mut reply, best_score, best_conf) = if let Some(fid) = chain.target_file {
+            let best_file = &self.files[&fid];
+            if asking_diff {
+                if let Some(last) = best_file.deltas.last() {
+                    let added_dec: Vec<String> = last.added_clauses.iter().map(|seq| self.codec.decode_clause(seq)).collect();
+                    let removed_dec: Vec<String> = last.removed_clauses.iter().map(|seq| self.codec.decode_clause(seq)).collect();
+                    (
+                        format!(
+                            "file={} rev={} (+{} clauses, -{} clauses, delta_concepts={}) conf={:.2} mode={} added={:?} removed={:?}",
+                            best_file.path,
+                            last.revision,
+                            last.added_clauses.len(),
+                            last.removed_clauses.len(),
+                            last.vector_delta.len(),
+                            chain.confidence,
+                            chain.mode.as_str(),
+                            added_dec,
+                            removed_dec
+                        ),
+                        chain.retrieval_score,
+                        chain.confidence,
+                    )
+                } else {
+                    ("No delta history recorded.".to_string(), chain.retrieval_score, chain.confidence)
+                }
+            } else {
+                let mut best_seq = best_file.clause_seqs.first();
+                let mut best_clause_score = -1.0f32;
+                for (idx, enc) in best_file.encoded_clauses.iter().enumerate() {
+                    let b = self.vectorize_clauses(std::slice::from_ref(enc));
+                    let s = q_blob.cosine(&b);
+                    if s > best_clause_score {
+                        best_clause_score = s;
+                        if let Some(seq) = best_file.clause_seqs.get(idx) {
+                            best_seq = Some(seq);
+                        }
+                    }
+                }
+                let best_clause = best_seq.map(|seq| self.codec.decode_clause(seq)).unwrap_or_default();
+                let mut rel_notes = Vec::new();
+                for &(s, r, o) in best_file.edges_weight.keys() {
+                    if q_blob.sparse.contains_key(&s) || q_blob.sparse.contains_key(&o) || q_blob.sparse.contains_key(&r) {
+                        let sn = self.codec.decode(s).unwrap_or("?");
+                        let rn = self.codec.decode(r).unwrap_or("?");
+                        let on = self.codec.decode(o).unwrap_or("?");
+                        let pl = self.manifold.transe_plausibility(s, r, o);
+                        rel_notes.push(format!("({sn}) -[{rn}:{pl:.2}]-> ({on})"));
+                    }
+                }
+                if rel_notes.is_empty() {
+                    for hop in &chain.hops {
+                        let sn = self.codec.decode(hop.src).unwrap_or("?");
+                        let rn = self.codec.decode(hop.rel).unwrap_or("rel");
+                        let on = self.codec.decode(hop.dst).unwrap_or("?");
+                        rel_notes.push(format!("({sn}) -[{rn}:{:.2}]-> ({on})", hop.plausibility));
+                    }
+                }
+                let mut attr_notes = Vec::new();
+                for &(c, k, v) in chain.attr_hits.iter().take(4) {
+                    let cn = self.codec.decode(c).unwrap_or("?");
+                    let kn = self.codec.decode(k).unwrap_or("attr");
+                    let vn = self.codec.decode(v).unwrap_or("?");
+                    attr_notes.push(format!("{cn}.{kn}={vn}"));
+                }
+                let noise_note = if noise_ratio >= 0.30 { format!(" [noise_damped ratio={noise_ratio:.2}]") } else { String::new() };
+                let attr_seg = if attr_notes.is_empty() { String::new() } else { format!(" | attrs=[{}]", attr_notes.join(", ")) };
+                let mut out = format!(
+                    "best_file={} (score={:.3}, conf={:.2}, mode={}, stop={}){} | answer=\"{}\" | relations=[{}]{}",
+                    best_file.path,
+                    chain.retrieval_score,
+                    chain.confidence,
+                    chain.mode.as_str(),
+                    chain.stop_reason.as_str(),
+                    noise_note,
+                    best_clause,
+                    rel_notes.into_iter().take(6).collect::<Vec<_>>().join("; "),
+                    attr_seg
+                );
+                if let Some((trust_sim, raw_sim, corr, idx)) = best_prior {
+                    if trust_sim > chain.retrieval_score {
+                        let prev = &self.interactions[idx];
+                        let prev_name = self.codec.decode(prev.actor_id).unwrap_or("user");
+                        let status = if corr { "corroborated" } else { "staged" };
+                        out.push_str(&format!(" | prior_memory(speaker={prev_name}, status={status}, sim={raw_sim:.3}, q=\"{}\")", prev.question));
+                    }
+                }
+                (out, chain.retrieval_score, chain.confidence)
+            }
+        } else if let Some((_, raw_sim, corr, idx)) = best_prior {
+            let prev = &self.interactions[idx];
+            let prev_name = self.codec.decode(prev.actor_id).unwrap_or("user");
+            let status = if corr { "corroborated" } else { "staged" };
+            (
+                format!("speaker={speaker_label} | past_interaction(with={prev_name}, status={status}, sim={raw_sim:.3}) | answer=\"{}\"", prev.answer),
+                raw_sim,
+                (raw_sim * 0.7).clamp(0.0, 1.0),
+            )
+        } else {
+            ("No files ingested yet.".to_string(), 0.0, 0.0)
+        };
+
+        let prof = self.actors.entry(speaker_norm).or_insert_with(|| ActorProfile { actor_id: speaker_norm, ..Default::default() });
+        prof.interactions_count += 1;
+        prof.last_seen_ms = ts_ms;
+        let next_pad = AffectPAD { valence: prof.pad_sentiment[0], arousal: prof.pad_sentiment[1], dominance: prof.pad_sentiment[2] }.blend(impulse, 0.30);
+        prof.pad_sentiment = [next_pad.valence, next_pad.arousal, next_pad.dominance];
+        prof.total_mentions += total_terms;
+        prof.noise_mentions += noise_terms;
+        let actor_noise = if prof.total_mentions >= 4 { (prof.noise_mentions as f32) / (prof.total_mentions as f32) } else { 0.0 };
+        let moral_breach = self.morals.violates(actor_noise, 0.0, actor_noise * 0.8);
+        let became_q = !prof.quarantined && (actor_noise >= 0.35 || moral_breach);
+        if became_q {
+            prof.quarantined = true;
+        }
+        if !prof.quarantined {
+            for (&cid, &w) in &q_blob.sparse {
+                *prof.topic_weights.entry(cid).or_insert(0.0) += w;
+            }
+        }
+        if became_q {
+            self.staging.rollback_actor(speaker_norm);
+            self.target_sentiments.insert(speaker_norm, AffectPAD { valence: -0.55, arousal: 0.75, dominance: -0.25 });
+            self.record_thought(thought_code::ACTOR_QUARANTINED, 0.90, speaker_norm, 0, actor_noise, 0.0);
+        }
+
+        let promoted_labels = self.promote_corroborated_staging();
+        if !promoted_labels.is_empty() {
+            reply.push_str(&format!(" | promoted=[{}]", promoted_labels.join(", ")));
+        }
+
+        let concept_ids: Vec<ConceptId> = q_blob.sparse.keys().copied().collect();
+        let rec = InteractionRecord { ts_ms, actor_id: speaker_norm, question: question.to_string(), answer: reply.clone(), concept_ids, query_blob: q_blob, score: best_score, confidence: best_conf };
+        if let Some(log_path) = interactions_log {
+            let _ = Self::append_interaction_tsv(log_path, &speaker_label, &rec);
+            if self.interactions.len() > 2048 {
+                let _ = self.compact_interactions_tsv(log_path, 2048);
+            }
+        }
+        self.interactions.push(rec);
+        self.state_epoch += 1;
+        self.dirty_for_analysis = true;
+        self.record_thought(thought_code::INTERACTION_STAGED, best_conf.max(0.30), speaker_norm, 0, promoted_labels.len() as f32, impulse.valence);
+        reply
+    }
+
+    pub fn answer(&mut self, question: &str) -> String {
+        self.ask_as("user", question, None)
+    }
+
+    /// Sleep-time reflection, asymmetric forgetting, and neighbor consolidation (power-gated).
+    pub fn run_self_analysis_cycle(&mut self) -> usize {
+        if self.intero.critical_power() {
+            self.record_thought(thought_code::POWER_THROTTLED, 0.90, 0, 0, self.intero.power_level, self.intero.fatigue);
+            self.dirty_for_analysis = false;
+            return 0;
+        }
+        let ts = now_ms();
+        let mut insights = 0usize;
+
+        for fk in self.files.values() {
+            let total = fk.blob.sparse.len().max(1);
+            let mut noise_cnt = 0usize;
+            let mut ranked: Vec<(ConceptId, u32)> = fk.blob.sparse.keys().map(|&cid| {
+                if self.quarantined_noise.contains(&cid) {
+                    noise_cnt += 1;
+                }
+                let freq = self.manifold.concepts.get(&cid).map(|c| c.frequency).unwrap_or(1);
+                (cid, freq)
+            }).collect();
+            ranked.sort_by(|a, b| b.1.cmp(&a.1));
+            let hubs: Vec<ConceptId> = ranked.into_iter().take(4).map(|(c, _)| c).collect();
+            let density = (fk.edges_weight.len() as f32) / (total as f32);
+            self.target_impressions.insert(fk.file_id, ImpressionMetric { ts_ms: ts, target_id: fk.file_id, is_actor: false, concept_count: fk.blob.sparse.len(), edge_count: fk.edges_weight.len(), surprise: fk.surprise, density, hub_ids: hubs });
+            let noise_ratio = (noise_cnt as f32) / (total as f32);
+            let pad = if noise_ratio > 0.25 {
+                AffectPAD { valence: -0.35, arousal: 0.65, dominance: -0.20 }
+            } else {
+                AffectPAD { valence: 0.45 + (density * 0.1).min(0.45), arousal: (0.40 + 0.30 * fk.surprise).clamp(0.0, 1.0), dominance: (0.30 + 0.15 * fk.efficiency.clamp(-1.0, 1.0)).clamp(-1.0, 1.0) }
+            };
+            self.target_sentiments.insert(fk.file_id, pad);
+            insights += 2;
+        }
+
+        let fkeys: Vec<u64> = self.files.keys().copied().collect();
+        for i in 0..fkeys.len() {
+            for j in (i + 1)..fkeys.len().min(i + 5) {
+                let fa = &self.files[&fkeys[i]];
+                let fb = &self.files[&fkeys[j]];
+                let v = fa.blob.cosine(&fb.blob);
+                let g = KnowledgeManifold::edge_jaccard(&fa.edges_weight, &fb.edges_weight);
+                if (0.70 * v + 0.30 * g) >= 0.65 {
+                    self.record_thought(thought_code::SEMANTIC_HARMONY, v.max(g), fkeys[i], fkeys[j], v, g);
+                    insights += 1;
+                } else if v < 0.10 {
+                    self.record_thought(thought_code::SEMANTIC_DIVERGENCE, 0.30, fkeys[i], fkeys[j], v, g);
+                    insights += 1;
+                }
+            }
+        }
+
+        for (&actor_id, prof) in &self.actors {
+            let mut ranked: Vec<(ConceptId, f32)> = prof.topic_weights.iter().map(|(&k, &v)| (k, v)).collect();
+            ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let hubs: Vec<ConceptId> = ranked.into_iter().take(4).map(|(c, _)| c).collect();
+            self.target_impressions.insert(actor_id, ImpressionMetric { ts_ms: ts, target_id: actor_id, is_actor: true, concept_count: prof.topic_weights.len(), edge_count: prof.interactions_count, surprise: 0.0, density: prof.pad_sentiment[0], hub_ids: hubs });
+            let pad = if prof.quarantined {
+                AffectPAD { valence: -0.30, arousal: 0.65, dominance: -0.25 }
+            } else if prof.interactions_count >= 2 {
+                AffectPAD { valence: (0.40 + prof.pad_sentiment[0] * 0.5).clamp(-1.0, 0.95), arousal: prof.pad_sentiment[1], dominance: 0.35 }
+            } else {
+                AffectPAD { valence: 0.20, arousal: 0.30, dominance: 0.10 }
+            };
+            self.target_sentiments.insert(actor_id, pad);
+            insights += 2;
+        }
+
+        let (_pruned, _reinforced) = self.manifold.consolidate_sleep(ts, 3_600_000.0, 0.05);
+        self.record_thought(thought_code::REFLECTION_CYCLE, 0.90, 0, 0, self.observer.last_surprise, self.affect.valence);
+        self.state_epoch += 1;
+        self.dirty_for_analysis = false;
+        insights + 1
+    }
+
+    pub fn export_sqlite(&self, db_path: &Path) -> Result<(), String> {
+        let mut sql = String::from(
+            "PRAGMA journal_mode=WAL;\nCREATE TABLE IF NOT EXISTS concepts(id TEXT PRIMARY KEY, surface TEXT, pos TEXT, grounding REAL, confidence REAL, freq INTEGER);\nCREATE TABLE IF NOT EXISTS edges(src TEXT, rel TEXT, dst TEXT, weight REAL, grounding REAL, PRIMARY KEY(src, rel, dst));\nCREATE TABLE IF NOT EXISTS interactions(ts_ms INTEGER, actor TEXT, question TEXT, score REAL);\nBEGIN TRANSACTION;\nDELETE FROM concepts;\nDELETE FROM edges;\nDELETE FROM interactions;\n",
+        );
+        let esc = |s: &str| s.replace('\'', "''");
+        for (&id, c) in &self.manifold.concepts {
+            let surf = self.codec.decode(id).unwrap_or("?");
+            let pos = format!("{:?}", PartOfSpeech::from_index(c.pos.argmax()));
+            sql.push_str(&format!("INSERT INTO concepts VALUES('{}','{}','{}',{:.3},{:.3},{});\n", id, esc(surf), pos, c.grounding, c.confidence, c.frequency));
+        }
+        for (&(s, r, d), e) in &self.manifold.edges {
+            let rel = self.codec.decode(r).unwrap_or("rel");
+            sql.push_str(&format!("INSERT INTO edges VALUES('{}','{}','{}',{:.3},{:.3});\n", s, esc(rel), d, e.weight, e.grounding));
+        }
+        for rec in &self.interactions {
+            let actor = self.codec.decode(rec.actor_id).unwrap_or("user");
+            sql.push_str(&format!("INSERT INTO interactions VALUES({},'{}','{}',{:.3});\n", rec.ts_ms, esc(actor), esc(&rec.question), rec.score));
+        }
+        sql.push_str("COMMIT;\n");
+        export_tsv_to_sqlite(db_path, &sql)
+    }
+
+    pub fn append_interaction_tsv(path: &Path, speaker_label: &str, rec: &InteractionRecord) -> Result<(), String> {
+        let header = "# FORMAT euglena_interactions v2\n# INTERACTION\tts_ms\tinterlocutor\tquestion\tanswer\tconcept_ids\tscore";
+        let cid_list: Vec<String> = rec.concept_ids.iter().map(|id| id.to_string()).collect();
+        let line = format!(
+            "INTERACTION\t{}\t{}\t{}\t{}\t{}\t{:.3}",
+            rec.ts_ms,
+            sanitize_tsv_field(speaker_label),
+            sanitize_tsv_field(&rec.question),
+            sanitize_tsv_field(&rec.answer),
+            cid_list.join(","),
+            rec.score
+        );
+        append_line_sync(path, Some(header), &line)
+    }
+
+    pub fn compact_interactions_tsv(&self, path: &Path, max_records: usize) -> Result<usize, String> {
+        let start = self.interactions.len().saturating_sub(max_records);
+        let kept = &self.interactions[start..];
+        let mut out = String::from("# FORMAT euglena_interactions v2\n# INTERACTION\tts_ms\tinterlocutor\tquestion\tanswer\tconcept_ids\tscore\n");
+        for rec in kept {
+            let sp = self.codec.decode(rec.actor_id).unwrap_or("user");
+            let cid_list: Vec<String> = rec.concept_ids.iter().map(|id| id.to_string()).collect();
+            out.push_str(&format!("INTERACTION\t{}\t{}\t{}\t{}\t{}\t{:.3}\n", rec.ts_ms, sanitize_tsv_field(sp), sanitize_tsv_field(&rec.question), sanitize_tsv_field(&rec.answer), cid_list.join(","), rec.score));
+        }
+        atomic_write(path, out.as_bytes())?;
+        Ok(kept.len())
+    }
+
+    pub fn render_all_state(&self) -> StateRenderBuffers {
+        let mut dict_out = String::from("# FORMAT euglena_math_state v3\n# FORMAT euglena_state v2\n");
+        for (&id, c) in &self.manifold.concepts {
+            let surf = self.codec.decode(id).unwrap_or("?");
+            let pos = PartOfSpeech::from_index(c.pos.argmax());
+            let g_label = if c.grounding >= 0.99 { "Canonical" } else if c.grounding >= 0.80 { "Composed" } else if c.grounding >= 0.50 { "InferredContext" } else { "UnresolvedNoise" };
+            dict_out.push_str(&format!("DICT\t{id}\t{:?}\t{}\t{}\tfreq={}\n", pos, g_label, sanitize_tsv_field(surf), c.frequency));
+        }
+        for (&(s, r, d), e) in &self.manifold.edges {
+            let rs = self.codec.decode(r).unwrap_or("rel");
+            dict_out.push_str(&format!("DICT_LINK\t{}\t{}\t{}\t{:.3}\n", s, sanitize_tsv_field(rs), d, e.weight));
+        }
+        for (&id, c) in &self.manifold.concepts {
+            for (&rel_id, val_ids) in &c.attrs {
+                let vals: Vec<String> = val_ids.iter().map(|v| v.to_string()).collect();
+                dict_out.push_str(&format!("NODE_ATTR\t{id}\t{rel_id}\t{}\n", vals.join(",")));
+            }
+        }
+        for fk in self.files.values() {
+            dict_out.push_str(&format!("FILE_META\t{}\t{}\t{}\t{:.3}\t{:.3}\t{}\n", fk.file_id, fk.deltas.len(), fk.latest_sha256, fk.surprise, fk.efficiency, sanitize_tsv_field(&fk.path)));
+            for seq in &fk.clause_seqs {
+                let seq_s: Vec<String> = seq.iter().map(|id| id.to_string()).collect();
+                dict_out.push_str(&format!("FILE_CLAUSE_SEQ\t{}\t{}\n", fk.file_id, seq_s.join(",")));
+            }
+            for d in &fk.deltas {
+                dict_out.push_str(&format!(
+                    "FILE_DELTA\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    fk.file_id,
+                    d.revision,
+                    d.ts_ms,
+                    sanitize_tsv_field(&d.sha256),
+                    Self::serialize_clause_seqs(&d.added_clauses),
+                    Self::serialize_clause_seqs(&d.removed_clauses),
+                    Self::serialize_edge_triples(&d.added_edges),
+                    Self::serialize_edge_triples(&d.removed_edges),
+                    Self::serialize_vec_delta(&d.vector_delta)
+                ));
+            }
+        }
+
+        let mut th_out = String::from("# euglena innerworld thoughts\n# THOUGHT\tts_ms\tkind\tconfidence\tdetail\n");
+        for t in &self.thoughts {
+            let t0 = self.codec.decode(t.target_id).unwrap_or("-");
+            let t1 = self.codec.decode(t.aux_id).unwrap_or("-");
+            th_out.push_str(&format!("THOUGHT\t{}\t{}\t{:.2}\t{}|{}|a={:.2}|b={:.2}\n", t.ts_ms, thought_code::label(t.kind_code), t.confidence, sanitize_tsv_field(t0), sanitize_tsv_field(t1), t.metric_a, t.metric_b));
+        }
+
+        let mut imp_out = String::from("# euglena innerworld impressions\n# IMPRESSION\tts_ms\tsubject\tsummary\tvector_density\n");
+        for imp in self.target_impressions.values() {
+            let subj_prefix = if imp.is_actor { "interlocutor:" } else { "file:" };
+            let name = self.codec.decode(imp.target_id).unwrap_or("?");
+            let hubs: Vec<&str> = imp.hub_ids.iter().filter_map(|id| self.codec.decode(*id)).collect();
+            imp_out.push_str(&format!("IMPRESSION\t{}\t{}{}\tconcepts={} edges={} surprise={:.2} hubs=[{}]\t{:.3}\n", imp.ts_ms, subj_prefix, sanitize_tsv_field(name), imp.concept_count, imp.edge_count, imp.surprise, hubs.join(", "), imp.density));
+        }
+
+        let mut sent_out = String::from("# euglena innerworld sentiments (PAD projection)\n# SENTIMENT\tts_ms\ttarget\tlabel\tvalence\tarousal\tdominance\n");
+        for (&tid, pad) in &self.target_sentiments {
+            let prefix = if self.actors.contains_key(&tid) { "interlocutor:" } else { "file:" };
+            let name = self.codec.decode(tid).unwrap_or("?");
+            sent_out.push_str(&format!("SENTIMENT\t{}\t{}{}\t{}\t{:.2}\t{:.2}\t{:.2}\n", now_ms(), prefix, sanitize_tsv_field(name), SurfaceCodec::decode_pad_label(*pad), pad.valence, pad.arousal, pad.dominance));
+        }
+
+        let mut act_out = String::from("# FORMAT euglena_interlocutors v2\n# INTERLOCUTOR\tname\tcount\tlast_seen_ms\tvalence\tquarantined\ttop_topics\n");
+        for prof in self.actors.values() {
+            let name = self.codec.decode(prof.actor_id).unwrap_or("?");
+            let mut topics: Vec<(&ConceptId, &f32)> = prof.topic_weights.iter().collect();
+            topics.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let top_names: Vec<String> = topics.into_iter().take(5).map(|(&cid, &w)| format!("{}:{w:.2}", self.codec.decode(cid).unwrap_or("?"))).collect();
+            act_out.push_str(&format!("INTERLOCUTOR\t{}\t{}\t{}\t{:.2}\t{}\t{}\n", sanitize_tsv_field(name), prof.interactions_count, prof.last_seen_ms, prof.pad_sentiment[0], prof.quarantined, top_names.join(", ")));
+        }
+
+        let mut st_out = String::from("# FORMAT euglena_staging v2\n# STAGED_CONCEPT\tsurface\tpos\tnoise\tmentions\tfirst_ts\tlast_ts\tpromoted\tspeakers\n");
+        for c in self.staging.concepts.values() {
+            let surf = self.codec.decode(c.concept_id).unwrap_or("?");
+            let sp: Vec<&str> = c.speakers.iter().filter_map(|id| self.codec.decode(*id)).collect();
+            st_out.push_str(&format!("STAGED_CONCEPT\t{}\t{:?}\t{:.2}\t{}\t{}\t{}\t{}\t{}\n", sanitize_tsv_field(surf), PartOfSpeech::from_index(c.pos.argmax()), c.noise_score, c.mentions, c.first_ts_ms, c.last_ts_ms, c.promoted, sp.join(",")));
+        }
+        for e in self.staging.edges.values() {
+            let s = self.codec.decode(e.src).unwrap_or("?");
+            let r = self.codec.decode(e.rel).unwrap_or("rel");
+            let d = self.codec.decode(e.dst).unwrap_or("?");
+            let sp: Vec<&str> = e.speakers.iter().filter_map(|id| self.codec.decode(*id)).collect();
+            st_out.push_str(&format!("STAGED_EDGE\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", sanitize_tsv_field(s), sanitize_tsv_field(r), sanitize_tsv_field(d), e.mentions, e.first_ts_ms, e.last_ts_ms, e.promoted, sp.join(",")));
+        }
+
+        let graphs = StructuredGraphFiles::render(&self.manifold, &self.staging, &self.files, &self.codec);
+        StateRenderBuffers { epoch: self.state_epoch, dictionary_state: dict_out, thoughts: th_out, impressions: imp_out, sentiments: sent_out, interlocutors: act_out, staging: st_out, graphs }
+    }
+
+    pub fn save_all_state(&self, workspace_root: &Path) -> Result<(), String> {
+        let _ = self.render_all_state().write_atomic_ordered(workspace_root, &self.write_gate)?;
+        Ok(())
+    }
+}
