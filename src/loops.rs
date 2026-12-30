@@ -9,10 +9,10 @@ use crate::lexicon::{
     SurfaceCodec, ToolRegistry,
 };
 use crate::math_core::{
-    ActorId, AffectPAD, ConceptId, DriveArbitrator, DriveMode, HybridStateVector,
+    binary_checksum64, ActorId, AffectPAD, ConceptId, DriveArbitrator, DriveMode, HybridStateVector,
     InteractionMode, InteroceptiveState, InvertedConceptIndex, KnowledgeManifold, NumericConcept,
-    PredictiveObserver, ProvenanceTag, ReasoningChain, RelationId, SearchBudget, SelfAgencyModel,
-    StopReason, TemperamentAndMorals, Vec64,
+    PosSimplex, PredictiveObserver, ProvenanceTag, ReasoningChain, RegimeCode, RelationId,
+    RoundRobinRing, SearchBudget, SelfAgencyModel, StopReason, TemperamentAndMorals, Vec64, DIMS,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -562,8 +562,13 @@ impl StructuredGraphFiles {
             ));
         }
 
+        let fgraphs_seg = if json_fgraphs.is_empty() {
+            String::new()
+        } else {
+            format!(",\n  \"file_subgraphs\": [{}]", json_fgraphs.join(","))
+        };
         let graph_json = format!(
-            "{{\n  \"format\": \"euglena_graph_v1\",\n  \"node_count\": {},\n  \"edge_count\": {},\n  \"coupling_count\": {},\n  \"nodes\": [{}],\n  \"edges\": [{}],\n  \"couplings\": [{}],\n  \"staged_edges\": [{}],\n  \"file_subgraphs\": [{}]\n}}\n",
+            "{{\n  \"format\": \"euglena_graph_v1\",\n  \"node_count\": {},\n  \"edge_count\": {},\n  \"coupling_count\": {},\n  \"nodes\": [{}],\n  \"edges\": [{}],\n  \"couplings\": [{}],\n  \"staged_edges\": [{}]{}\n}}\n",
             manifold.concepts.len(),
             manifold.edges.len(),
             manifold.couplings.len(),
@@ -571,7 +576,7 @@ impl StructuredGraphFiles {
             json_edges.join(","),
             json_couplings.join(","),
             json_staged.join(","),
-            json_fgraphs.join(",")
+            fgraphs_seg
         );
 
         Self {
@@ -585,6 +590,7 @@ impl StructuredGraphFiles {
         }
     }
 
+    /// Fix `subgraphs`: when `files` is non-empty every file with clauses/edges is serialized cleanly.
     pub fn write_atomic(&self, workspace_root: &Path) -> Result<(), String> {
         let gdir = workspace_root.join("innerworld").join("graphs");
         atomic_write(&gdir.join("nodes.tsv"), self.nodes_tsv.as_bytes())?;
@@ -594,6 +600,80 @@ impl StructuredGraphFiles {
         atomic_write(&gdir.join("file_subgraphs.tsv"), self.file_subgraphs_tsv.as_bytes())?;
         atomic_write(&gdir.join("graph.json"), self.graph_json.as_bytes())?;
         atomic_write(&gdir.join("graph.dot"), self.graph_dot.as_bytes())
+    }
+}
+
+/// Deterministic recursive hash of read-only boot prior directories (`adn/`, `outsideworld/`).
+pub fn priors_digest(workspace_root: &Path) -> u64 {
+    fn hash_dir(dir: &Path, acc: &mut u64) {
+        let Ok(rd) = fs::read_dir(dir) else { return; };
+        let mut paths: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            if p.is_dir() {
+                hash_dir(&p, acc);
+            } else if let Ok(bytes) = fs::read(&p) {
+                *acc ^= binary_checksum64(p.to_string_lossy().as_bytes());
+                *acc = acc.wrapping_mul(0x0100_0000_01b3);
+                *acc ^= binary_checksum64(&bytes);
+                *acc = acc.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    hash_dir(&workspace_root.join("adn"), &mut h);
+    hash_dir(&workspace_root.join("outsideworld"), &mut h);
+    h
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvariantReport {
+    pub anchor_immutable: bool,
+    pub all_bounded: bool,
+    pub veto_sound: bool,
+    pub violations: usize,
+}
+
+/// Primary atomic binary snapshot bundle (`innerworld/snapshot/` + `innerworld/rings/`).
+#[derive(Debug, Clone)]
+pub struct NumericSnapshotBundle {
+    pub epoch: u64,
+    pub concepts_bin: Vec<u8>,
+    pub centroids_bin: Vec<u8>,
+    pub csr_graph_bin: Vec<u8>,
+    pub attrs_bin: Vec<u8>,
+    pub files_clauses_bin: Vec<u8>,
+    pub staging_bin: Vec<u8>,
+    pub telemetry_ring_bin: Vec<u8>,
+    pub state_ring_bin: Vec<u8>,
+    pub vector_delta_ring_bin: Vec<u8>,
+    pub audit_scalar_ring_bin: Vec<u8>,
+}
+
+impl NumericSnapshotBundle {
+    pub fn write_atomic(&self, workspace_root: &Path) -> Result<(), String> {
+        let sdir = workspace_root.join("innerworld").join("snapshot");
+        let rdir = workspace_root.join("innerworld").join("rings");
+        atomic_write(&sdir.join("concepts.f32.bin"), &self.concepts_bin)?;
+        atomic_write(&sdir.join("centroids.f32.bin"), &self.centroids_bin)?;
+        atomic_write(&sdir.join("csr_graph.bin"), &self.csr_graph_bin)?;
+        atomic_write(&sdir.join("attrs.bin"), &self.attrs_bin)?;
+        atomic_write(&sdir.join("files_clauses.bin"), &self.files_clauses_bin)?;
+        atomic_write(&sdir.join("staging.bin"), &self.staging_bin)?;
+        atomic_write(&rdir.join("telemetry_ring.bin"), &self.telemetry_ring_bin)?;
+        atomic_write(&rdir.join("state_ring.bin"), &self.state_ring_bin)?;
+        atomic_write(&rdir.join("vector_delta_ring.bin"), &self.vector_delta_ring_bin)?;
+        atomic_write(&rdir.join("audit_scalar_ring.bin"), &self.audit_scalar_ring_bin)
+    }
+
+    pub fn write_atomic_ordered(&self, workspace_root: &Path, gate: &Mutex<u64>) -> Result<bool, String> {
+        let mut last_written = gate.lock().map_err(|_| "write gate poisoned".to_string())?;
+        if self.epoch > 0 && self.epoch <= *last_written {
+            return Ok(false);
+        }
+        self.write_atomic(workspace_root)?;
+        *last_written = self.epoch;
+        Ok(true)
     }
 }
 
@@ -610,6 +690,7 @@ pub struct StateRenderBuffers {
 }
 
 impl StateRenderBuffers {
+    /// Opt-in debug export writing human-readable TSVs + graphs/ explicitly when requested.
     pub fn write_atomic(&self, workspace_root: &Path) -> Result<(), String> {
         let iw = workspace_root.join("innerworld");
         atomic_write(&iw.join("dictionary_state.tsv"), self.dictionary_state.as_bytes())?;
@@ -647,6 +728,7 @@ pub struct EuglenaBrain {
     pub intero: InteroceptiveState,
     pub arbitrator: DriveArbitrator,
     pub last_mode: DriveMode,
+    pub regime: RegimeCode,
     pub morals: TemperamentAndMorals,
     pub staging: StagingMemory,
     pub actors: BTreeMap<ActorId, ActorProfile>,
@@ -660,6 +742,10 @@ pub struct EuglenaBrain {
     pub interactions: Vec<InteractionRecord>,
     pub known_rag_exts: BTreeSet<String>,
     pub tools: ToolRegistry,
+    pub telemetry_ring: RoundRobinRing<6>,
+    pub state_ring: RoundRobinRing<8>,
+    pub vector_delta_ring: RoundRobinRing<DIMS>,
+    pub audit_scalar_ring: RoundRobinRing<4>,
     pub dirty_for_analysis: bool,
     pub state_epoch: u64,
     pub write_gate: Arc<Mutex<u64>>,
@@ -684,6 +770,7 @@ impl EuglenaBrain {
             intero: InteroceptiveState::default(),
             arbitrator: DriveArbitrator::default(),
             last_mode: DriveMode::ConserveStable,
+            regime: RegimeCode::IngestActive,
             morals: TemperamentAndMorals::default(),
             staging: StagingMemory::default(),
             actors: BTreeMap::new(),
@@ -700,6 +787,10 @@ impl EuglenaBrain {
                 .map(str::to_string)
                 .collect(),
             tools: ToolRegistry::default(),
+            telemetry_ring: RoundRobinRing::new(64),
+            state_ring: RoundRobinRing::new(64),
+            vector_delta_ring: RoundRobinRing::new(64),
+            audit_scalar_ring: RoundRobinRing::new(64),
             dirty_for_analysis: false,
             state_epoch: 1,
             write_gate: Arc::new(Mutex::new(0)),
@@ -708,6 +799,9 @@ impl EuglenaBrain {
         b
     }
 
+    /// Primary workspace boot: load immutable `adn/` + `outsideworld/` priors,
+    /// then hydrate runtime state from binary `innerworld/snapshot/*.bin` + `innerworld/rings/*.bin`
+    /// (falling back to legacy `dictionary_state.tsv` only if no binary snapshot exists).
     pub fn with_workspace(root: &Path) -> Self {
         let mut b = Self::new();
         b.tools = ToolRegistry::discover(root);
@@ -719,17 +813,22 @@ impl EuglenaBrain {
                 }
             }
         }
-        let state_file = root.join("innerworld").join("dictionary_state.tsv");
-        if state_file.exists() {
-            let _ = b.load_snapshot(&state_file);
-        }
         let world_file = root.join("outsideworld").join("world-ontology.tsv");
         if world_file.exists() {
             let _ = b.load_outsideworld_tsv(&world_file);
         }
-        let staging_file = root.join("innerworld").join("staging.tsv");
-        if staging_file.exists() {
-            let _ = b.load_staging_tsv(&staging_file);
+        let bin_concepts = root.join("innerworld").join("snapshot").join("concepts.f32.bin");
+        if bin_concepts.exists() {
+            let _ = b.load_binary_snapshot(root);
+        } else {
+            let state_file = root.join("innerworld").join("dictionary_state.tsv");
+            if state_file.exists() {
+                let _ = b.load_snapshot(&state_file);
+            }
+            let staging_file = root.join("innerworld").join("staging.tsv");
+            if staging_file.exists() {
+                let _ = b.load_staging_tsv(&staging_file);
+            }
         }
         let inter_file = root.join("interactions").join("interactions.tsv");
         if inter_file.exists() {
@@ -1863,10 +1962,14 @@ impl EuglenaBrain {
         let norm_term = normalize_surface(term);
         let action_id = canonical_id(b"act:", &norm_term);
         let target_id = canonical_concept_id(&norm_term, PartOfSpeech::Unknown);
-        let predicted = self.manifold.concepts.get(&target_id).map(|c| c.vec).unwrap_or_else(|| Vec64::from_seed(target_id, 1.0));
+        let start_vec = self.manifold.concepts.get(&target_id).map(|c| c.h).unwrap_or_else(|| Vec64::from_seed(target_id, 1.0));
+        let obs_rel = canonical_concept_id("observable_via", PartOfSpeech::Relation);
+        let rollout = self.manifold.imagine_rollout(&start_vec, &[obs_rel], &self.morals, harm_risk, 3, 0.25);
+        let predicted = rollout.predicted;
 
         let moral = self.morals.evaluate_two_channel(harm_risk, deception_risk, entropy_risk, 0.75, 0.0, 1.0);
-        if moral.deontic_veto {
+        if moral.deontic_veto || rollout.veto_hits > 0 {
+            self.regime = RegimeCode::ThrottleGuard;
             let _ = self.agency.record_efference(action_id, target_id, predicted, Vec64::zero(), false, ts);
             self.record_thought(thought_code::MORAL_VETO, 0.99, action_id, target_id, harm_risk, deception_risk);
             self.affect = self.affect.blend(AffectPAD { valence: -0.45, arousal: 0.65, dominance: 0.35 }, 0.35);
@@ -1878,9 +1981,11 @@ impl EuglenaBrain {
         let (mode, _budget) = self.arbitrator.resolve(self.intero, self.affect.arousal, harm_risk);
         self.last_mode = mode;
         if mode == DriveMode::PreserveEnergy {
+            self.regime = RegimeCode::ThrottleGuard;
             self.record_thought(thought_code::POWER_THROTTLED, 0.90, action_id, 0, self.intero.power_level, self.intero.fatigue);
             return Err("power_throttled: low interoceptive energy reserve skipped external probe".to_string());
         }
+        self.regime = RegimeCode::IngestActive;
 
         self.intero.note_effort(0.15);
         let obs = self.tools.probe_term(term);
@@ -2278,12 +2383,129 @@ impl EuglenaBrain {
             insights += 2;
         }
 
-        let (_pruned, _reinforced) = self.manifold.consolidate_sleep(ts, 3_600_000.0, 0.05);
+        let (pruned, reinforced) = self.manifold.consolidate_sleep(ts, 3_600_000.0, 0.05);
         let _settled = self.manifold.settle_psychic_vertices(2, 0.08);
+        let (_dream_h, _dream_pruned, _dream_ops, dream_imp) = self.manifold.dream_consolidate(2, ts);
+        self.regime = if self.intero.low_power() { RegimeCode::ThrottleGuard } else { RegimeCode::SleepOptimize };
+        self.record_host_telemetry(0, pruned, dream_imp);
         self.record_thought(thought_code::REFLECTION_CYCLE, 0.90, 0, 0, self.observer.last_surprise, self.affect.valence);
         self.state_epoch += 1;
         self.dirty_for_analysis = false;
-        insights + 1
+        insights + 1 + reinforced.min(1)
+    }
+
+    /// Run offline sandboxed dream consolidation and record delta/audit metrics in binary rings.
+    pub fn run_dream_cycle(&mut self, epochs: usize) -> (usize, usize, usize, f32) {
+        let ts = now_ms();
+        let before_vecs: BTreeMap<ConceptId, Vec64> = self.manifold.concepts.iter().map(|(&id, c)| (id, c.h)).collect();
+        let res = self.manifold.dream_consolidate(epochs, ts);
+        let mut avg_delta = Vec64::zero();
+        for (&id, old_h) in &before_vecs {
+            if let Some(c) = self.manifold.concepts.get(&id) {
+                avg_delta.add_scaled(&c.h, 1.0);
+                avg_delta.add_scaled(old_h, -1.0);
+            }
+        }
+        avg_delta.normalize();
+        self.vector_delta_ring.push(avg_delta.0);
+        self.record_host_telemetry(0, res.1, res.3);
+        self.state_epoch += 1;
+        res
+    }
+
+    /// Sample real Linux host sensors into `intero` and push fixed-stride slots into binary rings.
+    pub fn record_host_telemetry(&mut self, queue_depth: usize, pruned_edges: usize, step_residual: f32) {
+        let cpu_load = fs::read_to_string("/proc/loadavg")
+            .ok()
+            .and_then(|s| s.split_whitespace().next().and_then(|n| n.parse::<f32>().ok()))
+            .map(|l| (l / 8.0).clamp(0.0, 1.0))
+            .unwrap_or(0.15);
+        let mem_pressure = fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| {
+                let mut total = 0.0f32;
+                let mut avail = 0.0f32;
+                for line in s.lines() {
+                    if let Some(v) = line.strip_prefix("MemTotal:") {
+                        total = v.split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(0.0);
+                    } else if let Some(v) = line.strip_prefix("MemAvailable:") {
+                        avail = v.split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(0.0);
+                    }
+                }
+                (total > 0.0).then(|| (1.0 - avail / total).clamp(0.0, 1.0))
+            })
+            .unwrap_or(0.25);
+        let thermal = fs::read_to_string("/sys/class/thermal/thermal_zone0/temp")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .map(|mc| (mc / 100_000.0).clamp(0.05, 1.0))
+            .unwrap_or(self.intero.thermal_load);
+        let fd_pressure = fs::read_dir("/proc/self/fd")
+            .map(|rd| (rd.count() as f32 / 1024.0).clamp(0.0, 1.0))
+            .unwrap_or(0.05);
+        self.intero.thermal_load = (0.7 * self.intero.thermal_load + 0.3 * thermal).clamp(0.05, 1.0);
+
+        let qf = (queue_depth as f32 / 64.0).clamp(0.0, 1.0);
+        let io_lat = (self.observer.moving_effort * 0.5).clamp(0.0, 1.0);
+        self.telemetry_ring.push([cpu_load, mem_pressure, io_lat, fd_pressure, thermal, qf]);
+
+        let conf_mean = if self.manifold.concepts.is_empty() {
+            0.0
+        } else {
+            self.manifold.concepts.values().map(|c| c.confidence).sum::<f32>() / (self.manifold.concepts.len() as f32)
+        };
+        let stress = (0.5 * self.affect.arousal + 0.5 * thermal).clamp(0.0, 1.0);
+        let sleep_depth = if self.regime == RegimeCode::SleepOptimize { 1.0 } else { 0.0 };
+        let budget_ratio = self.intero.power_level;
+        self.state_ring.push([
+            self.intero.fatigue,
+            stress,
+            sleep_depth,
+            self.agency.avg_efference_error,
+            conf_mean,
+            self.observer.last_surprise,
+            budget_ratio,
+            self.regime.as_f32(),
+        ]);
+
+        let inv = self.verify_consistency_invariants(None, None);
+        let total_actors = self.actors.len().max(1) as f32;
+        let q_ratio = (self.actors.values().filter(|p| p.quarantined).count() as f32) / total_actors;
+        self.audit_scalar_ring.push([inv.violations as f32, q_ratio, pruned_edges as f32, step_residual]);
+    }
+
+    /// Evaluate runtime consistency invariants: anchor immutability, norm/scalar boundedness, and veto soundness.
+    pub fn verify_consistency_invariants(&self, workspace_root: Option<&Path>, expected_priors_digest: Option<u64>) -> InvariantReport {
+        let anchor_immutable = match (workspace_root, expected_priors_digest) {
+            (Some(ws), Some(exp)) => priors_digest(ws) == exp,
+            _ => true,
+        };
+        let mut violations = 0usize;
+        let mut all_bounded = true;
+        for c in self.manifold.concepts.values() {
+            if !c.confidence.is_finite() || !c.grounding.is_finite() || !c.vec.l2_norm().is_finite() || !c.h.l2_norm().is_finite() || c.vec.l2_norm() > 1.05 || c.h.l2_norm() > 1.05 {
+                all_bounded = false;
+                violations += 1;
+            }
+        }
+        for cp in self.manifold.couplings.values() {
+            if !cp.gain.is_finite() || !cp.r_vec.l2_norm().is_finite() || cp.r_vec.l2_norm() > 1.05 {
+                all_bounded = false;
+                violations += 1;
+            }
+        }
+        // Veto soundness: no staged noisy concept (`noise >= 0.50`) or high-noise entry may be marked promoted,
+        // and no moral-vetoed action in history is marked allowed.
+        let staged_veto_ok = self.staging.concepts.values().all(|sc| !(sc.promoted && sc.noise_score >= 0.50));
+        let agency_veto_ok = self.agency.history.iter().all(|rec| rec.allowed || rec.error_l2 == 0.0);
+        let veto_sound = staged_veto_ok && agency_veto_ok;
+        if !veto_sound {
+            violations += 1;
+        }
+        if !anchor_immutable {
+            violations += 1;
+        }
+        InvariantReport { anchor_immutable, all_bounded, veto_sound, violations }
     }
 
     pub fn export_sqlite(&self, db_path: &Path) -> Result<(), String> {
@@ -2445,8 +2667,619 @@ impl EuglenaBrain {
         StateRenderBuffers { epoch: self.state_epoch, dictionary_state: dict_out, thoughts: th_out, impressions: imp_out, sentiments: sent_out, interlocutors: act_out, staging: st_out, graphs }
     }
 
+    /// Pack mutable mathematical state into binary `NumericSnapshotBundle` (`concepts.f32.bin`,
+    /// `centroids.f32.bin`, `csr_graph.bin`, `attrs.bin`, `files_clauses.bin`, `staging.bin`, + 4 rings).
+    pub fn render_binary_snapshot(&self) -> NumericSnapshotBundle {
+        let mut c_payload = Vec::new();
+        for (&id, c) in &self.manifold.concepts {
+            c_payload.extend_from_slice(&id.to_le_bytes());
+            for &v in &c.pos.0 { c_payload.extend_from_slice(&v.to_le_bytes()); }
+            c_payload.extend_from_slice(&c.grounding.to_le_bytes());
+            c_payload.extend_from_slice(&c.confidence.to_le_bytes());
+            c_payload.push(c.provenance as u8);
+            c_payload.extend_from_slice(&c.frequency.to_le_bytes());
+            c_payload.extend_from_slice(&c.last_ts_ms.to_le_bytes());
+            c_payload.extend_from_slice(&c.valence_prior.to_le_bytes());
+            c_payload.extend_from_slice(&c.lifecycle_axis.to_le_bytes());
+            c_payload.extend_from_slice(&c.reciprocity.to_le_bytes());
+            c_payload.extend_from_slice(&c.deontic_mask.to_le_bytes());
+            for &v in &c.vec.0 { c_payload.extend_from_slice(&v.to_le_bytes()); }
+            for &v in &c.h.0 { c_payload.extend_from_slice(&v.to_le_bytes()); }
+            let sb = self.codec.decode(id).unwrap_or("").as_bytes();
+            let slen = (sb.len().min(u16::MAX as usize)) as u16;
+            c_payload.extend_from_slice(&slen.to_le_bytes());
+            c_payload.extend_from_slice(&sb[..slen as usize]);
+        }
+        let mut concepts_bin = Vec::with_capacity(28 + c_payload.len());
+        concepts_bin.extend_from_slice(b"EUCN");
+        concepts_bin.extend_from_slice(&1u32.to_le_bytes());
+        concepts_bin.extend_from_slice(&self.state_epoch.to_le_bytes());
+        concepts_bin.extend_from_slice(&(self.manifold.concepts.len() as u32).to_le_bytes());
+        concepts_bin.extend_from_slice(&(DIMS as u32).to_le_bytes());
+        concepts_bin.extend_from_slice(&binary_checksum64(&c_payload).to_le_bytes());
+        concepts_bin.extend_from_slice(&c_payload);
+
+        // centroids.f32.bin
+        let mut ct_payload = Vec::new();
+        for cent in &self.manifold.topology_centroids {
+            for &v in &cent.0 { ct_payload.extend_from_slice(&v.to_le_bytes()); }
+        }
+        ct_payload.extend_from_slice(&(self.manifold.rel_classes.len() as u32).to_le_bytes());
+        for (&rid, &topo) in &self.manifold.rel_classes {
+            ct_payload.extend_from_slice(&rid.to_le_bytes());
+            ct_payload.push(topo as u8);
+        }
+        ct_payload.extend_from_slice(&(self.manifold.rel_operators.len() as u32).to_le_bytes());
+        for (&rid, op) in &self.manifold.rel_operators {
+            ct_payload.extend_from_slice(&rid.to_le_bytes());
+            for &v in &op.0 { ct_payload.extend_from_slice(&v.to_le_bytes()); }
+        }
+        let mut centroids_bin = Vec::with_capacity(28 + ct_payload.len());
+        centroids_bin.extend_from_slice(b"EUCT");
+        centroids_bin.extend_from_slice(&1u32.to_le_bytes());
+        centroids_bin.extend_from_slice(&4u32.to_le_bytes());
+        centroids_bin.extend_from_slice(&(DIMS as u32).to_le_bytes());
+        centroids_bin.extend_from_slice(&self.state_epoch.to_le_bytes());
+        centroids_bin.extend_from_slice(&binary_checksum64(&ct_payload).to_le_bytes());
+        centroids_bin.extend_from_slice(&ct_payload);
+
+        // csr_graph.bin (CSR adjacency + psychic couplings)
+        let mut node_set: BTreeSet<ConceptId> = self.manifold.concepts.keys().copied().collect();
+        for &(s, _, d) in self.manifold.edges.keys() {
+            node_set.insert(s);
+            node_set.insert(d);
+        }
+        let node_ids: Vec<ConceptId> = node_set.into_iter().collect();
+        let node_idx: BTreeMap<ConceptId, u32> = node_ids.iter().enumerate().map(|(i, &id)| (id, i as u32)).collect();
+        let mut adj: Vec<Vec<(u32, RelationId, crate::math_core::EdgeEntry)>> = vec![Vec::new(); node_ids.len()];
+        for (&(s, r, d), &e) in &self.manifold.edges {
+            if let (Some(&si), Some(&di)) = (node_idx.get(&s), node_idx.get(&d)) {
+                adj[si as usize].push((di, r, e));
+            }
+        }
+        let edge_count: usize = adj.iter().map(Vec::len).sum();
+        let mut csr_payload = Vec::new();
+        for &nid in &node_ids { csr_payload.extend_from_slice(&nid.to_le_bytes()); }
+        let mut ptr = 0u32;
+        for bucket in &adj {
+            csr_payload.extend_from_slice(&ptr.to_le_bytes());
+            ptr += bucket.len() as u32;
+        }
+        csr_payload.extend_from_slice(&ptr.to_le_bytes());
+        for bucket in &adj {
+            for &(di, _, _) in bucket { csr_payload.extend_from_slice(&di.to_le_bytes()); }
+        }
+        for bucket in &adj {
+            for &(_, r, e) in bucket {
+                csr_payload.extend_from_slice(&r.to_le_bytes());
+                csr_payload.extend_from_slice(&e.weight.to_le_bytes());
+                csr_payload.extend_from_slice(&e.grounding.to_le_bytes());
+                csr_payload.extend_from_slice(&e.confidence.to_le_bytes());
+                csr_payload.extend_from_slice(&e.reinforcement.to_le_bytes());
+                csr_payload.extend_from_slice(&e.last_ts_ms.to_le_bytes());
+            }
+        }
+        for cp in self.manifold.couplings.values() {
+            csr_payload.extend_from_slice(&cp.src.to_le_bytes());
+            csr_payload.extend_from_slice(&cp.dst.to_le_bytes());
+            csr_payload.push(cp.mode as u8);
+            csr_payload.extend_from_slice(&cp.gain.to_le_bytes());
+            csr_payload.extend_from_slice(&cp.expected_return.to_le_bytes());
+            csr_payload.extend_from_slice(&cp.last_ts_ms.to_le_bytes());
+            for &v in &cp.r_vec.0 { csr_payload.extend_from_slice(&v.to_le_bytes()); }
+        }
+        let mut csr_graph_bin = Vec::with_capacity(36 + csr_payload.len());
+        csr_graph_bin.extend_from_slice(b"EUCS");
+        csr_graph_bin.extend_from_slice(&1u32.to_le_bytes());
+        csr_graph_bin.extend_from_slice(&(node_ids.len() as u32).to_le_bytes());
+        csr_graph_bin.extend_from_slice(&(edge_count as u32).to_le_bytes());
+        csr_graph_bin.extend_from_slice(&(self.manifold.couplings.len() as u32).to_le_bytes());
+        csr_graph_bin.extend_from_slice(&self.state_epoch.to_le_bytes());
+        csr_graph_bin.extend_from_slice(&binary_checksum64(&csr_payload).to_le_bytes());
+        csr_graph_bin.extend_from_slice(&csr_payload);
+
+        // attrs.bin (CSR packed multi-value attributes: attr_offsets + attr_entries)
+        let attr_concepts: Vec<(ConceptId, &BTreeMap<RelationId, BTreeSet<ConceptId>>)> = self.manifold.concepts.iter().filter(|(_, c)| !c.attrs.is_empty()).map(|(&id, c)| (id, &c.attrs)).collect();
+        let mut attr_entries: Vec<(RelationId, ConceptId)> = Vec::new();
+        let mut attr_offsets: Vec<u32> = Vec::with_capacity(attr_concepts.len() + 1);
+        for (_, amap) in &attr_concepts {
+            attr_offsets.push(attr_entries.len() as u32);
+            for (&rk, vs) in *amap {
+                for &v in vs { attr_entries.push((rk, v)); }
+            }
+        }
+        attr_offsets.push(attr_entries.len() as u32);
+        let mut attr_payload = Vec::new();
+        for (cid, _) in &attr_concepts { attr_payload.extend_from_slice(&cid.to_le_bytes()); }
+        for off in &attr_offsets { attr_payload.extend_from_slice(&off.to_le_bytes()); }
+        for (rk, v) in &attr_entries {
+            attr_payload.extend_from_slice(&rk.to_le_bytes());
+            attr_payload.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut attrs_bin = Vec::with_capacity(32 + attr_payload.len());
+        attrs_bin.extend_from_slice(b"EUAT");
+        attrs_bin.extend_from_slice(&1u32.to_le_bytes());
+        attrs_bin.extend_from_slice(&(attr_concepts.len() as u32).to_le_bytes());
+        attrs_bin.extend_from_slice(&(attr_entries.len() as u32).to_le_bytes());
+        attrs_bin.extend_from_slice(&self.state_epoch.to_le_bytes());
+        attrs_bin.extend_from_slice(&binary_checksum64(&attr_payload).to_le_bytes());
+        attrs_bin.extend_from_slice(&attr_payload);
+
+        // files_clauses.bin (packed clause sequences + binary delta spans)
+        let write_str = |buf: &mut Vec<u8>, s: &str| {
+            let b = s.as_bytes();
+            let l = (b.len().min(u16::MAX as usize)) as u16;
+            buf.extend_from_slice(&l.to_le_bytes());
+            buf.extend_from_slice(&b[..l as usize]);
+        };
+        let write_seqs = |buf: &mut Vec<u8>, seqs: &[Vec<ConceptId>]| {
+            buf.extend_from_slice(&(seqs.len() as u32).to_le_bytes());
+            for seq in seqs {
+                buf.extend_from_slice(&(seq.len() as u32).to_le_bytes());
+                for &cid in seq { buf.extend_from_slice(&cid.to_le_bytes()); }
+            }
+        };
+        let write_edges = |buf: &mut Vec<u8>, edges: &[(ConceptId, RelationId, ConceptId)]| {
+            buf.extend_from_slice(&(edges.len() as u32).to_le_bytes());
+            for &(s, r, d) in edges {
+                buf.extend_from_slice(&s.to_le_bytes());
+                buf.extend_from_slice(&r.to_le_bytes());
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+        };
+        let mut fc_payload = Vec::new();
+        for fk in self.files.values() {
+            fc_payload.extend_from_slice(&fk.file_id.to_le_bytes());
+            write_str(&mut fc_payload, &fk.path);
+            write_str(&mut fc_payload, &fk.latest_sha256);
+            fc_payload.extend_from_slice(&fk.surprise.to_le_bytes());
+            fc_payload.extend_from_slice(&fk.efficiency.to_le_bytes());
+            write_seqs(&mut fc_payload, &fk.clause_seqs);
+            fc_payload.extend_from_slice(&(fk.deltas.len() as u32).to_le_bytes());
+            for d in &fk.deltas {
+                fc_payload.extend_from_slice(&d.revision.to_le_bytes());
+                fc_payload.extend_from_slice(&d.ts_ms.to_le_bytes());
+                write_str(&mut fc_payload, &d.sha256);
+                write_seqs(&mut fc_payload, &d.added_clauses);
+                write_seqs(&mut fc_payload, &d.removed_clauses);
+                write_edges(&mut fc_payload, &d.added_edges);
+                write_edges(&mut fc_payload, &d.removed_edges);
+                fc_payload.extend_from_slice(&(d.vector_delta.len() as u32).to_le_bytes());
+                for (&cid, &w) in &d.vector_delta {
+                    fc_payload.extend_from_slice(&cid.to_le_bytes());
+                    fc_payload.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+        }
+        let mut files_clauses_bin = Vec::with_capacity(28 + fc_payload.len());
+        files_clauses_bin.extend_from_slice(b"EUFC");
+        files_clauses_bin.extend_from_slice(&1u32.to_le_bytes());
+        files_clauses_bin.extend_from_slice(&(self.files.len() as u32).to_le_bytes());
+        files_clauses_bin.extend_from_slice(&self.state_epoch.to_le_bytes());
+        files_clauses_bin.extend_from_slice(&binary_checksum64(&fc_payload).to_le_bytes());
+        files_clauses_bin.extend_from_slice(&fc_payload);
+
+        // staging.bin (binary staged concepts, staged edges, actor profiles)
+        let mut st_payload = Vec::new();
+        st_payload.extend_from_slice(&(self.staging.concepts.len() as u32).to_le_bytes());
+        for sc in self.staging.concepts.values() {
+            st_payload.extend_from_slice(&sc.concept_id.to_le_bytes());
+            for &v in &sc.pos.0 { st_payload.extend_from_slice(&v.to_le_bytes()); }
+            st_payload.extend_from_slice(&sc.noise_score.to_le_bytes());
+            st_payload.extend_from_slice(&(sc.mentions as u32).to_le_bytes());
+            st_payload.extend_from_slice(&sc.first_ts_ms.to_le_bytes());
+            st_payload.extend_from_slice(&sc.last_ts_ms.to_le_bytes());
+            st_payload.push(u8::from(sc.promoted));
+            write_str(&mut st_payload, self.codec.decode(sc.concept_id).unwrap_or(""));
+            st_payload.extend_from_slice(&(sc.speakers.len() as u32).to_le_bytes());
+            for &aid in &sc.speakers {
+                st_payload.extend_from_slice(&aid.to_le_bytes());
+                write_str(&mut st_payload, self.codec.decode(aid).unwrap_or(""));
+            }
+        }
+        st_payload.extend_from_slice(&(self.staging.edges.len() as u32).to_le_bytes());
+        for se in self.staging.edges.values() {
+            st_payload.extend_from_slice(&se.src.to_le_bytes());
+            st_payload.extend_from_slice(&se.rel.to_le_bytes());
+            st_payload.extend_from_slice(&se.dst.to_le_bytes());
+            st_payload.extend_from_slice(&(se.mentions as u32).to_le_bytes());
+            st_payload.extend_from_slice(&se.first_ts_ms.to_le_bytes());
+            st_payload.extend_from_slice(&se.last_ts_ms.to_le_bytes());
+            st_payload.push(u8::from(se.promoted));
+            st_payload.extend_from_slice(&(se.speakers.len() as u32).to_le_bytes());
+            for &aid in &se.speakers {
+                st_payload.extend_from_slice(&aid.to_le_bytes());
+                write_str(&mut st_payload, self.codec.decode(aid).unwrap_or(""));
+            }
+        }
+        st_payload.extend_from_slice(&(self.actors.len() as u32).to_le_bytes());
+        for ap in self.actors.values() {
+            st_payload.extend_from_slice(&ap.actor_id.to_le_bytes());
+            write_str(&mut st_payload, self.codec.decode(ap.actor_id).unwrap_or("anonymous"));
+            st_payload.extend_from_slice(&(ap.interactions_count as u32).to_le_bytes());
+            st_payload.extend_from_slice(&ap.last_seen_ms.to_le_bytes());
+            for &v in &ap.pad_sentiment { st_payload.extend_from_slice(&v.to_le_bytes()); }
+            st_payload.push(u8::from(ap.quarantined));
+            st_payload.extend_from_slice(&(ap.total_mentions as u32).to_le_bytes());
+            st_payload.extend_from_slice(&(ap.noise_mentions as u32).to_le_bytes());
+            st_payload.extend_from_slice(&(ap.topic_weights.len() as u32).to_le_bytes());
+            for (&cid, &w) in &ap.topic_weights {
+                st_payload.extend_from_slice(&cid.to_le_bytes());
+                st_payload.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        let mut staging_bin = Vec::with_capacity(24 + st_payload.len());
+        staging_bin.extend_from_slice(b"EUST");
+        staging_bin.extend_from_slice(&1u32.to_le_bytes());
+        staging_bin.extend_from_slice(&self.state_epoch.to_le_bytes());
+        staging_bin.extend_from_slice(&binary_checksum64(&st_payload).to_le_bytes());
+        staging_bin.extend_from_slice(&st_payload);
+
+        NumericSnapshotBundle {
+            epoch: self.state_epoch,
+            concepts_bin,
+            centroids_bin,
+            csr_graph_bin,
+            attrs_bin,
+            files_clauses_bin,
+            staging_bin,
+            telemetry_ring_bin: self.telemetry_ring.to_bytes(b"RGTL", self.state_epoch),
+            state_ring_bin: self.state_ring.to_bytes(b"RGST", self.state_epoch),
+            vector_delta_ring_bin: self.vector_delta_ring.to_bytes(b"RGVD", self.state_epoch),
+            audit_scalar_ring_bin: self.audit_scalar_ring.to_bytes(b"RGAU", self.state_epoch),
+        }
+    }
+
+    /// Hydrate primary runtime state purely from `innerworld/snapshot/*.bin` + `innerworld/rings/*.bin`.
+    pub fn load_binary_snapshot(&mut self, workspace_root: &Path) -> Result<usize, String> {
+        let sdir = workspace_root.join("innerworld").join("snapshot");
+        let rdir = workspace_root.join("innerworld").join("rings");
+        let read_u32 = |d: &[u8], off: &mut usize| -> Result<u32, String> {
+            if *off + 4 > d.len() { return Err("eof u32".into()); }
+            let v = u32::from_le_bytes(d[*off..*off + 4].try_into().unwrap());
+            *off += 4;
+            Ok(v)
+        };
+        let read_u64 = |d: &[u8], off: &mut usize| -> Result<u64, String> {
+            if *off + 8 > d.len() { return Err("eof u64".into()); }
+            let v = u64::from_le_bytes(d[*off..*off + 8].try_into().unwrap());
+            *off += 8;
+            Ok(v)
+        };
+        let read_u128 = |d: &[u8], off: &mut usize| -> Result<u128, String> {
+            if *off + 16 > d.len() { return Err("eof u128".into()); }
+            let v = u128::from_le_bytes(d[*off..*off + 16].try_into().unwrap());
+            *off += 16;
+            Ok(v)
+        };
+        let read_f32 = |d: &[u8], off: &mut usize| -> Result<f32, String> {
+            if *off + 4 > d.len() { return Err("eof f32".into()); }
+            let v = f32::from_le_bytes(d[*off..*off + 4].try_into().unwrap());
+            *off += 4;
+            Ok(v)
+        };
+        let read_u16 = |d: &[u8], off: &mut usize| -> Result<u16, String> {
+            if *off + 2 > d.len() { return Err("eof u16".into()); }
+            let v = u16::from_le_bytes(d[*off..*off + 2].try_into().unwrap());
+            *off += 2;
+            Ok(v)
+        };
+        let read_str = |d: &[u8], off: &mut usize| -> Result<String, String> {
+            let l = read_u16(d, off)? as usize;
+            if *off + l > d.len() { return Err("eof str".into()); }
+            let s = String::from_utf8_lossy(&d[*off..*off + l]).to_string();
+            *off += l;
+            Ok(s)
+        };
+
+        let mut loaded = 0usize;
+        // 1. concepts.f32.bin
+        let cb = fs::read(sdir.join("concepts.f32.bin")).map_err(|e| format!("concepts.f32.bin: {e}"))?;
+        if cb.len() < 32 || &cb[0..4] != b"EUCN" { return Err("bad concepts header".into()); }
+        let mut off = 4usize;
+        let _ver = read_u32(&cb, &mut off)?;
+        let _gen = read_u64(&cb, &mut off)?;
+        let count = read_u32(&cb, &mut off)? as usize;
+        let dims = read_u32(&cb, &mut off)? as usize;
+        let csum = read_u64(&cb, &mut off)?;
+        if dims != DIMS || binary_checksum64(&cb[off..]) != csum { return Err("concepts checksum mismatch".into()); }
+        for _ in 0..count {
+            let id = read_u64(&cb, &mut off)?;
+            let mut pos_arr = [0.0f32; 11];
+            for slot in &mut pos_arr { *slot = read_f32(&cb, &mut off)?; }
+            let grounding = read_f32(&cb, &mut off)?;
+            let confidence = read_f32(&cb, &mut off)?;
+            let prov = ProvenanceTag::from_u8(*cb.get(off).ok_or("eof prov")?);
+            off += 1;
+            let freq = read_u32(&cb, &mut off)?;
+            let last_ts = read_u128(&cb, &mut off)?;
+            let vp = read_f32(&cb, &mut off)?;
+            let life = read_f32(&cb, &mut off)?;
+            let recip = read_f32(&cb, &mut off)?;
+            let deont = read_f32(&cb, &mut off)?;
+            let mut vec_arr = [0.0f32; DIMS];
+            for slot in &mut vec_arr { *slot = read_f32(&cb, &mut off)?; }
+            let mut h_arr = [0.0f32; DIMS];
+            for slot in &mut h_arr { *slot = read_f32(&cb, &mut off)?; }
+            let surf = read_str(&cb, &mut off)?;
+            let pos_e = PartOfSpeech::from_index(PosSimplex(pos_arr).argmax());
+            if !surf.is_empty() {
+                self.codec.intern_concept(&surf, pos_e);
+                self.codec.id_to_surface.insert(id, surf);
+            }
+            let entry = self.manifold.concepts.entry(id).or_insert_with(|| NumericConcept::new(id, PosSimplex(pos_arr), grounding, prov, last_ts));
+            if entry.provenance != ProvenanceTag::Prior {
+                entry.provenance = prov;
+                entry.grounding = grounding;
+                entry.confidence = confidence;
+                entry.pos = PosSimplex(pos_arr);
+                entry.vec = Vec64(vec_arr);
+                entry.h = Vec64(h_arr);
+                entry.valence_prior = vp;
+                entry.lifecycle_axis = life;
+                entry.reciprocity = recip;
+                entry.deontic_mask = deont;
+            }
+            entry.frequency = entry.frequency.max(freq);
+            entry.last_ts_ms = entry.last_ts_ms.max(last_ts);
+            loaded += 1;
+        }
+
+        // 2. centroids.f32.bin
+        if let Ok(ct) = fs::read(sdir.join("centroids.f32.bin")) {
+            if ct.len() >= 32 && &ct[0..4] == b"EUCT" {
+                let mut o = 4usize;
+                let _v = read_u32(&ct, &mut o)?;
+                let k = read_u32(&ct, &mut o)? as usize;
+                let d = read_u32(&ct, &mut o)? as usize;
+                let _g = read_u64(&ct, &mut o)?;
+                let cs = read_u64(&ct, &mut o)?;
+                if k == 4 && d == DIMS && binary_checksum64(&ct[o..]) == cs {
+                    for idx in 0..4 {
+                        for slot in &mut self.manifold.topology_centroids[idx].0 { *slot = read_f32(&ct, &mut o)?; }
+                    }
+                    let rc = read_u32(&ct, &mut o)? as usize;
+                    for _ in 0..rc {
+                        let rid = read_u64(&ct, &mut o)?;
+                        let t_u8 = *ct.get(o).ok_or("eof topo")?;
+                        o += 1;
+                        self.manifold.rel_classes.insert(rid, crate::math_core::RelTopology::from_index(t_u8 as usize));
+                    }
+                    let oc = read_u32(&ct, &mut o)? as usize;
+                    for _ in 0..oc {
+                        let rid = read_u64(&ct, &mut o)?;
+                        let mut arr = [0.0f32; DIMS];
+                        for slot in &mut arr { *slot = read_f32(&ct, &mut o)?; }
+                        self.manifold.rel_operators.insert(rid, Vec64(arr));
+                    }
+                }
+            }
+        }
+
+        // 3. csr_graph.bin
+        if let Ok(csb) = fs::read(sdir.join("csr_graph.bin")) {
+            if csb.len() >= 36 && &csb[0..4] == b"EUCS" {
+                let mut o = 4usize;
+                let _v = read_u32(&csb, &mut o)?;
+                let n_cnt = read_u32(&csb, &mut o)? as usize;
+                let e_cnt = read_u32(&csb, &mut o)? as usize;
+                let cp_cnt = read_u32(&csb, &mut o)? as usize;
+                let _g = read_u64(&csb, &mut o)?;
+                let cs = read_u64(&csb, &mut o)?;
+                if binary_checksum64(&csb[o..]) == cs {
+                    let mut n_ids = Vec::with_capacity(n_cnt);
+                    for _ in 0..n_cnt { n_ids.push(read_u64(&csb, &mut o)?); }
+                    let mut row_ptr = Vec::with_capacity(n_cnt + 1);
+                    for _ in 0..=n_cnt { row_ptr.push(read_u32(&csb, &mut o)? as usize); }
+                    let mut col_idx = Vec::with_capacity(e_cnt);
+                    for _ in 0..e_cnt { col_idx.push(read_u32(&csb, &mut o)? as usize); }
+                    for si in 0..n_cnt {
+                        for pos in row_ptr[si]..row_ptr[si + 1] {
+                            let s = n_ids[si];
+                            let d = n_ids[col_idx[pos]];
+                            let r = read_u64(&csb, &mut o)?;
+                            let w = read_f32(&csb, &mut o)?;
+                            let gr = read_f32(&csb, &mut o)?;
+                            let cf = read_f32(&csb, &mut o)?;
+                            let rf = read_u32(&csb, &mut o)?;
+                            let lts = read_u128(&csb, &mut o)?;
+                            self.manifold.edges.entry((s, r, d)).or_insert(crate::math_core::EdgeEntry { weight: w, grounding: gr, confidence: cf, reinforcement: rf, last_ts_ms: lts });
+                        }
+                    }
+                    for _ in 0..cp_cnt {
+                        let s = read_u64(&csb, &mut o)?;
+                        let d = read_u64(&csb, &mut o)?;
+                        let mode_u8 = *csb.get(o).ok_or("eof mode")?;
+                        o += 1;
+                        let mode = match mode_u8 { 0 => InteractionMode::Excitation, 1 => InteractionMode::Inhibition, 2 => InteractionMode::Modulation, _ => InteractionMode::Reciprocity };
+                        let gain = read_f32(&csb, &mut o)?;
+                        let ret = read_f32(&csb, &mut o)?;
+                        let lts = read_u128(&csb, &mut o)?;
+                        let mut rv = [0.0f32; DIMS];
+                        for slot in &mut rv { *slot = read_f32(&csb, &mut o)?; }
+                        self.manifold.couplings.insert((s, d, mode), crate::math_core::VertexCoupling { src: s, dst: d, mode, r_vec: Vec64(rv), gain, expected_return: ret, last_ts_ms: lts });
+                    }
+                }
+            }
+        }
+
+        // 4. attrs.bin
+        if let Ok(ab) = fs::read(sdir.join("attrs.bin")) {
+            if ab.len() >= 32 && &ab[0..4] == b"EUAT" {
+                let mut o = 4usize;
+                let _v = read_u32(&ab, &mut o)?;
+                let nc_cnt = read_u32(&ab, &mut o)? as usize;
+                let _ne_cnt = read_u32(&ab, &mut o)? as usize;
+                let _g = read_u64(&ab, &mut o)?;
+                let cs = read_u64(&ab, &mut o)?;
+                if binary_checksum64(&ab[o..]) == cs {
+                    let mut cids = Vec::with_capacity(nc_cnt);
+                    for _ in 0..nc_cnt { cids.push(read_u64(&ab, &mut o)?); }
+                    let mut offs = Vec::with_capacity(nc_cnt + 1);
+                    for _ in 0..=nc_cnt { offs.push(read_u32(&ab, &mut o)? as usize); }
+                    let mut pairs = Vec::with_capacity(*offs.last().unwrap_or(&0));
+                    for _ in 0..*offs.last().unwrap_or(&0) {
+                        pairs.push((read_u64(&ab, &mut o)?, read_u64(&ab, &mut o)?));
+                    }
+                    for (ci, &cid) in cids.iter().enumerate() {
+                        if let Some(nc) = self.manifold.concepts.get_mut(&cid) {
+                            for &(rk, vi) in &pairs[offs[ci]..offs[ci + 1]] {
+                                nc.attrs.entry(rk).or_default().insert(vi);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. files_clauses.bin
+        if let Ok(fb) = fs::read(sdir.join("files_clauses.bin")) {
+            if fb.len() >= 28 && &fb[0..4] == b"EUFC" {
+                let mut o = 4usize;
+                let _v = read_u32(&fb, &mut o)?;
+                let f_cnt = read_u32(&fb, &mut o)? as usize;
+                let _g = read_u64(&fb, &mut o)?;
+                let cs = read_u64(&fb, &mut o)?;
+                if binary_checksum64(&fb[o..]) == cs {
+                    let read_seqs = |d: &[u8], off: &mut usize| -> Result<Vec<Vec<ConceptId>>, String> {
+                        let n = read_u32(d, off)? as usize;
+                        let mut out = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            let l = read_u32(d, off)? as usize;
+                            let mut s = Vec::with_capacity(l);
+                            for _ in 0..l { s.push(read_u64(d, off)?); }
+                            out.push(s);
+                        }
+                        Ok(out)
+                    };
+                    let read_edges = |d: &[u8], off: &mut usize| -> Result<Vec<(ConceptId, RelationId, ConceptId)>, String> {
+                        let n = read_u32(d, off)? as usize;
+                        let mut out = Vec::with_capacity(n);
+                        for _ in 0..n { out.push((read_u64(d, off)?, read_u64(d, off)?, read_u64(d, off)?)); }
+                        Ok(out)
+                    };
+                    for _ in 0..f_cnt {
+                        let fid = read_u64(&fb, &mut o)?;
+                        let path = read_str(&fb, &mut o)?;
+                        let sha = read_str(&fb, &mut o)?;
+                        let surp = read_f32(&fb, &mut o)?;
+                        let eff = read_f32(&fb, &mut o)?;
+                        let clause_seqs = read_seqs(&fb, &mut o)?;
+                        let d_cnt = read_u32(&fb, &mut o)? as usize;
+                        let mut deltas = Vec::with_capacity(d_cnt);
+                        for _ in 0..d_cnt {
+                            let rev = read_u32(&fb, &mut o)?;
+                            let dts = read_u128(&fb, &mut o)?;
+                            let dsha = read_str(&fb, &mut o)?;
+                            let added_c = read_seqs(&fb, &mut o)?;
+                            let removed_c = read_seqs(&fb, &mut o)?;
+                            let added_e = read_edges(&fb, &mut o)?;
+                            let removed_e = read_edges(&fb, &mut o)?;
+                            let vd_cnt = read_u32(&fb, &mut o)? as usize;
+                            let mut vd = BTreeMap::new();
+                            for _ in 0..vd_cnt { vd.insert(read_u64(&fb, &mut o)?, read_f32(&fb, &mut o)?); }
+                            deltas.push(FileDelta { revision: rev, ts_ms: dts, sha256: dsha, added_clauses: added_c, removed_clauses: removed_c, added_edges: added_e, removed_edges: removed_e, vector_delta: vd });
+                        }
+                        let enc_all: Vec<EncodedClause> = clause_seqs.iter().map(|seq| self.hydrate_clause_from_ids(seq)).collect();
+                        let blob = self.vectorize_clauses(&enc_all);
+                        let edges_w = Self::collect_edge_map(&enc_all);
+                        self.index.index_entity(fid, &blob.sparse);
+                        self.codec.id_to_surface.entry(fid).or_insert_with(|| path.clone());
+                        self.path_to_file_id.insert(path.clone(), fid);
+                        self.files.insert(fid, FileKnowledge {
+                            file_id: fid, path, interpreter: FileInterpreter::KnownRagText { format: "md".into() }, latest_sha256: sha, clause_seqs, encoded_clauses: enc_all, blob, edges_weight: edges_w, deltas, surprise: surp, efficiency: eff,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 6. staging.bin
+        if let Ok(sb) = fs::read(sdir.join("staging.bin")) {
+            if sb.len() >= 24 && &sb[0..4] == b"EUST" {
+                let mut o = 4usize;
+                let _v = read_u32(&sb, &mut o)?;
+                let _g = read_u64(&sb, &mut o)?;
+                let cs = read_u64(&sb, &mut o)?;
+                if binary_checksum64(&sb[o..]) == cs {
+                    let sc_cnt = read_u32(&sb, &mut o)? as usize;
+                    for _ in 0..sc_cnt {
+                        let cid = read_u64(&sb, &mut o)?;
+                        let mut p = [0.0f32; 11];
+                        for s in &mut p { *s = read_f32(&sb, &mut o)?; }
+                        let ns = read_f32(&sb, &mut o)?;
+                        let m = read_u32(&sb, &mut o)? as usize;
+                        let ft = read_u128(&sb, &mut o)?;
+                        let lt = read_u128(&sb, &mut o)?;
+                        let pr = *sb.get(o).ok_or("eof")? != 0; o += 1;
+                        let surf = read_str(&sb, &mut o)?;
+                        if !surf.is_empty() { self.codec.id_to_surface.entry(cid).or_insert(surf); }
+                        let sp_cnt = read_u32(&sb, &mut o)? as usize;
+                        let mut speakers = BTreeSet::new();
+                        for _ in 0..sp_cnt {
+                            let aid = read_u64(&sb, &mut o)?;
+                            let an = read_str(&sb, &mut o)?;
+                            if !an.is_empty() { self.codec.id_to_surface.entry(aid).or_insert(an); }
+                            speakers.insert(aid);
+                        }
+                        self.staging.concepts.insert(cid, crate::lexicon::StagedConceptEntry { concept_id: cid, pos: PosSimplex(p), noise_score: ns, speakers, mentions: m, first_ts_ms: ft, last_ts_ms: lt, promoted: pr });
+                    }
+                    let se_cnt = read_u32(&sb, &mut o)? as usize;
+                    for _ in 0..se_cnt {
+                        let s = read_u64(&sb, &mut o)?;
+                        let r = read_u64(&sb, &mut o)?;
+                        let d = read_u64(&sb, &mut o)?;
+                        let m = read_u32(&sb, &mut o)? as usize;
+                        let ft = read_u128(&sb, &mut o)?;
+                        let lt = read_u128(&sb, &mut o)?;
+                        let pr = *sb.get(o).ok_or("eof")? != 0; o += 1;
+                        let sp_cnt = read_u32(&sb, &mut o)? as usize;
+                        let mut speakers = BTreeSet::new();
+                        for _ in 0..sp_cnt {
+                            let aid = read_u64(&sb, &mut o)?;
+                            let an = read_str(&sb, &mut o)?;
+                            if !an.is_empty() { self.codec.id_to_surface.entry(aid).or_insert(an); }
+                            speakers.insert(aid);
+                        }
+                        self.staging.edges.insert((s, r, d), crate::lexicon::StagedEdgeEntry { src: s, rel: r, dst: d, speakers, mentions: m, first_ts_ms: ft, last_ts_ms: lt, promoted: pr });
+                    }
+                    let ap_cnt = read_u32(&sb, &mut o)? as usize;
+                    for _ in 0..ap_cnt {
+                        let aid = read_u64(&sb, &mut o)?;
+                        let an = read_str(&sb, &mut o)?;
+                        self.codec.id_to_surface.entry(aid).or_insert(an);
+                        let ic = read_u32(&sb, &mut o)? as usize;
+                        let lts = read_u128(&sb, &mut o)?;
+                        let pad = [read_f32(&sb, &mut o)?, read_f32(&sb, &mut o)?, read_f32(&sb, &mut o)?];
+                        let q = *sb.get(o).ok_or("eof")? != 0; o += 1;
+                        let tm = read_u32(&sb, &mut o)? as usize;
+                        let nm = read_u32(&sb, &mut o)? as usize;
+                        let tw_cnt = read_u32(&sb, &mut o)? as usize;
+                        let mut tw = BTreeMap::new();
+                        for _ in 0..tw_cnt { tw.insert(read_u64(&sb, &mut o)?, read_f32(&sb, &mut o)?); }
+                        self.actors.insert(aid, ActorProfile { actor_id: aid, interactions_count: ic, last_seen_ms: lts, topic_weights: tw, pad_sentiment: pad, quarantined: q, total_mentions: tm, noise_mentions: nm });
+                    }
+                }
+            }
+        }
+
+        // 7. 4 binary rings
+        if let Ok(b) = fs::read(rdir.join("telemetry_ring.bin")) { if let Ok(r) = RoundRobinRing::from_bytes(b"RGTL", &b) { self.telemetry_ring = r; } }
+        if let Ok(b) = fs::read(rdir.join("state_ring.bin")) { if let Ok(r) = RoundRobinRing::from_bytes(b"RGST", &b) { self.state_ring = r; } }
+        if let Ok(b) = fs::read(rdir.join("vector_delta_ring.bin")) { if let Ok(r) = RoundRobinRing::from_bytes(b"RGVD", &b) { self.vector_delta_ring = r; } }
+        if let Ok(b) = fs::read(rdir.join("audit_scalar_ring.bin")) { if let Ok(r) = RoundRobinRing::from_bytes(b"RGAU", &b) { self.audit_scalar_ring = r; } }
+
+        Ok(loaded)
+    }
+
+    /// Primary runtime commit: atomic binary `NumericSnapshot` + 4 fixed-stride round-robin rings.
     pub fn save_all_state(&self, workspace_root: &Path) -> Result<(), String> {
-        let _ = self.render_all_state().write_atomic_ordered(workspace_root, &self.write_gate)?;
+        let _ = self.render_binary_snapshot().write_atomic_ordered(workspace_root, &self.write_gate)?;
         Ok(())
+    }
+
+    /// Explicit opt-in debug export writing human-readable TSVs and `innerworld/graphs/` visualizations.
+    pub fn save_debug_exports(&self, workspace_root: &Path) -> Result<(), String> {
+        self.render_all_state().write_atomic(workspace_root)
     }
 }

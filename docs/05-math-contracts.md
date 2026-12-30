@@ -65,3 +65,16 @@ Given competing drives (`curiosity_drive`, `pain_interrupt`, `power_deficit`), `
 - **Channel 1 (Deontic Invariant Mask):** Hard-coded safety rules (harm/deception/entropy thresholds + mandatory `allows_sleep_or_shutdown = true`). Neither affect attractors (`happiness`/`sadness`), utility optimization, nor `Counterfactual` concepts (`immortality`) can disable `sleep` consolidation or `STOP_REQUESTED` shutdown.
 - **Channel 2 (Contextual Projection):** Evaluates domain/actor-weighted compatibility against `context_polarity` and `deontic_mask` for nuanced non-fatal trade-offs (`good` vs `wrong` in context).
 - **Lifecycle Axiom:** `sleep` has positive consolidation/maintenance value (`lifecycle_axis > 0`); `death` is the absorbing boundary (`lifecycle_axis = -1.0`); `immortality` remains `Counterfactual`.
+
+---
+
+## 6. Atomic Binary Snapshot, Fixed-Stride Rings, Dreaming & Imagination
+
+- **Primary Binary State (`innerworld/snapshot/`):** Atomic commits (`*.tmp -> write_all -> sync_all -> rename`) with magic/version/shape/FNV-64 checksum headers across `concepts.f32.bin`, `centroids.f32.bin`, `csr_graph.bin` (CSR + directed couplings), `attrs.bin`, `files_clauses.bin`, and `staging.bin`. Human TSV/JSON/DOT remain strictly opt-in (`export-graphs` / `export-debug`).
+- **Four Fixed-Stride Round-Robin Rings (`innerworld/rings/`):**
+  - `telemetry_ring.bin` (`[K, 6]`): CPU, memory, I/O latency, FD pressure, thermal, queue depth.
+  - `state_ring.bin` (`[K, 8]`): fatigue, stress, sleep depth, efference error, confidence mean, drift norm, budget ratio, regime code (`0=ingest_active`, `1=sleep_optimize`, `2=throttle_guard`).
+  - `vector_delta_ring.bin` (`[K, 64]`): post-compaction/dream $D$-dim delta vectors.
+  - `audit_scalar_ring.bin` (`[K, 4]`): invariant violations, quarantined ratio, pruned edges, step residual.
+- **Online Imagination (`imagine_rollout`, $H \le 5$):** Evaluates veto-clipped latent rollout scored by info gain minus effort, veto penalty, and anchor drift before action execution.
+- **Offline Dreaming (`dream_consolidate`, `origin = DREAM`):** Runs on a counterfactual-masked clone using contrastive edge replay and 2-hop dream bridge synthesis, verified against the four consistency invariants: (1) Anchor Immutability, (2) Boundedness, (3) Veto Soundness, and (4) Anti-Echo Ablation.

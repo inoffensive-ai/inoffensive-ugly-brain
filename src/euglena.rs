@@ -3,7 +3,7 @@
 //! background sleep reflection thread, interactive REPL, and integration test suite.
 
 use crate::loops::{EuglenaBrain, IngestOutcome};
-use crate::math_core::InteroceptiveState;
+use crate::math_core::{InteroceptiveState, RegimeCode};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -222,16 +222,16 @@ pub fn spawn_self_analysis_thread(brain: Arc<RwLock<EuglenaBrain>>, workspace_ro
                 let rendered_opt = if let Ok(mut guard) = brain.write() {
                     if guard.dirty_for_analysis && !guard.intero.critical_power() {
                         let insights = guard.run_self_analysis_cycle();
-                        Some((insights, guard.render_all_state(), Arc::clone(&guard.write_gate)))
+                        Some((insights, guard.render_binary_snapshot(), Arc::clone(&guard.write_gate)))
                     } else {
                         None
                     }
                 } else {
                     None
                 };
-                if let Some((insights, rendered, gate)) = rendered_opt {
-                    let _ = rendered.write_atomic_ordered(&workspace_root, &gate);
-                    println!("[euglena:reflect] synthesized {insights} innerworld metrics");
+                if let Some((insights, bin_snap, gate)) = rendered_opt {
+                    let _ = bin_snap.write_atomic_ordered(&workspace_root, &gate);
+                    println!("[euglena:reflect] synthesized {insights} innerworld metrics (binary snapshot)");
                 }
             }
         })
@@ -278,34 +278,43 @@ pub fn watch_folder(dir: &Path, workspace_root: &Path) -> Result<(), String> {
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
         let events = watcher.wait_events(sleeper.current_ms.min(i32::MAX as u64) as i32);
         if events.is_empty() {
-            let (intero_now, sleep_step) = if let Ok(mut guard) = brain.write() {
+            let (intero_now, regime_now, sleep_step) = if let Ok(mut guard) = brain.write() {
                 guard.intero.recover_sleep(sleeper.current_ms);
-                (guard.intero, sleeper.current_ms)
+                guard.regime = if guard.intero.low_power() {
+                    RegimeCode::ThrottleGuard
+                } else {
+                    RegimeCode::SleepOptimize
+                };
+                guard.record_host_telemetry(0, 0, 0.0);
+                (guard.intero, guard.regime, sleeper.current_ms)
             } else {
-                (InteroceptiveState::default(), sleeper.current_ms)
+                (InteroceptiveState::default(), RegimeCode::SleepOptimize, sleeper.current_ms)
             };
             sleeper.on_idle_cycle(intero_now);
             println!(
-                "[euglena] state={:?} mode_sleep={}ms power={:.2} next_sleep={}ms (idle_cycles={})",
-                sleeper.state, sleep_step, intero_now.power_level, sleeper.current_ms, sleeper.idle_cycles
+                "[euglena] state={:?} regime={} mode_sleep={}ms power={:.2} next_sleep={}ms (idle_cycles={})",
+                sleeper.state, regime_now.as_str(), sleep_step, intero_now.power_level, sleeper.current_ms, sleeper.idle_cycles
             );
             continue;
         }
         sleeper.on_event_wake();
         let unique: BTreeSet<PathBuf> = events.into_iter().collect();
+        let q_len = unique.len();
         let rendered_opt = if let Ok(mut guard) = brain.write() {
+            guard.regime = RegimeCode::IngestActive;
             for p in unique {
                 match guard.ingest_file(&p) {
                     Ok(out) => println!("[euglena] wake on {}: {:?}", p.display(), out),
                     Err(e) => eprintln!("[euglena] error {}: {e}", p.display()),
                 }
             }
-            Some((guard.render_all_state(), Arc::clone(&guard.write_gate)))
+            guard.record_host_telemetry(q_len, 0, 0.0);
+            Some((guard.render_binary_snapshot(), Arc::clone(&guard.write_gate)))
         } else {
             None
         };
-        if let Some((rendered, gate)) = rendered_opt {
-            let _ = rendered.write_atomic_ordered(workspace_root, &gate);
+        if let Some((bin_snap, gate)) = rendered_opt {
+            let _ = bin_snap.write_atomic_ordered(workspace_root, &gate);
         }
     }
     let _ = analyzer.join();
@@ -326,7 +335,7 @@ pub fn interact_loop(dir: &Path, workspace_root: &Path, initial_speaker: &str) -
     let mut speaker = initial_speaker.to_string();
 
     println!(
-        "[euglena] interactive mode | speaker={speaker} | tools={active_tools:?} | commands: /speaker <name>, /tools <term>, /power <0..1>, /analyze, /stats, /staging, /rollback <name>, /quit"
+        "[euglena] interactive mode | speaker={speaker} | tools={active_tools:?} | commands: /speaker <name>, /tools <term>, /power <0..1>, /analyze, /dream, /export-debug, /stats, /staging, /rollback <name>, /quit"
     );
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());
@@ -371,25 +380,47 @@ pub fn interact_loop(dir: &Path, workspace_root: &Path, initial_speaker: &str) -
             let rendered_opt = if let Ok(mut guard) = brain.write() {
                 let removed = guard.rollback_interlocutor(rest);
                 println!("[euglena] quarantined `{}` (purged {removed} staged entries)", rest.trim());
-                Some((guard.render_all_state(), Arc::clone(&guard.write_gate)))
+                Some((guard.render_binary_snapshot(), Arc::clone(&guard.write_gate)))
             } else {
                 None
             };
-            if let Some((rendered, gate)) = rendered_opt {
-                let _ = rendered.write_atomic_ordered(workspace_root, &gate);
+            if let Some((bin_snap, gate)) = rendered_opt {
+                let _ = bin_snap.write_atomic_ordered(workspace_root, &gate);
             }
             continue;
         }
         if trimmed == "/analyze" {
             let rendered_opt = if let Ok(mut guard) = brain.write() {
                 let c = guard.run_self_analysis_cycle();
-                Some((c, guard.render_all_state(), Arc::clone(&guard.write_gate)))
+                Some((c, guard.render_binary_snapshot(), Arc::clone(&guard.write_gate)))
             } else {
                 None
             };
-            if let Some((c, rendered, gate)) = rendered_opt {
-                let _ = rendered.write_atomic_ordered(workspace_root, &gate);
-                println!("[euglena] self-analysis ran ({c} metrics)");
+            if let Some((c, bin_snap, gate)) = rendered_opt {
+                let _ = bin_snap.write_atomic_ordered(workspace_root, &gate);
+                println!("[euglena] self-analysis ran ({c} metrics, binary snapshot committed)");
+            }
+            continue;
+        }
+        if trimmed == "/dream" {
+            let res_opt = if let Ok(mut guard) = brain.write() {
+                let res = guard.run_dream_cycle(3);
+                Some((res, guard.render_binary_snapshot(), Arc::clone(&guard.write_gate)))
+            } else {
+                None
+            };
+            if let Some(((bridges, pruned_cf, ops, imp), bin_snap, gate)) = res_opt {
+                let _ = bin_snap.write_atomic_ordered(workspace_root, &gate);
+                println!("[euglena:dream] bridges={bridges} pruned_cf={pruned_cf} refined_ops={ops} err_reduction={imp:.4}");
+            }
+            continue;
+        }
+        if trimmed == "/export-debug" {
+            if let Ok(guard) = brain.read() {
+                match guard.save_debug_exports(workspace_root) {
+                    Ok(()) => println!("[euglena] exported opt-in debug TSV/JSON/DOT to {}/innerworld", workspace_root.display()),
+                    Err(e) => eprintln!("[euglena] export-debug error: {e}"),
+                }
             }
             continue;
         }
@@ -428,13 +459,13 @@ pub fn interact_loop(dir: &Path, workspace_root: &Path, initial_speaker: &str) -
             let rec = guard.interactions.last().cloned();
             let sp_id = guard.codec.intern_actor(&speaker);
             let sp_lbl = guard.codec.decode(sp_id).unwrap_or("user").to_string();
-            let rendered = guard.render_all_state();
+            let bin_snap = guard.render_binary_snapshot();
             let gate = Arc::clone(&guard.write_gate);
-            Some((reply, rec, sp_lbl, guard.interactions.len(), rendered, gate))
+            Some((reply, rec, sp_lbl, guard.interactions.len(), bin_snap, gate))
         } else {
             None
         };
-        if let Some((reply, rec_opt, sp_lbl, total_cnt, rendered, gate)) = post_turn {
+        if let Some((reply, rec_opt, sp_lbl, total_cnt, bin_snap, gate)) = post_turn {
             if let Some(rec) = rec_opt {
                 let _ = EuglenaBrain::append_interaction_tsv(&interactions_log, &sp_lbl, &rec);
             }
@@ -443,7 +474,7 @@ pub fn interact_loop(dir: &Path, workspace_root: &Path, initial_speaker: &str) -
                     let _ = guard.compact_interactions_tsv(&interactions_log, 2048);
                 }
             }
-            let _ = rendered.write_atomic_ordered(workspace_root, &gate);
+            let _ = bin_snap.write_atomic_ordered(workspace_root, &gate);
             println!("[{speaker}] -> {reply}");
         }
     }
@@ -512,19 +543,51 @@ pub fn cli_main() {
                 println!("  {line}");
             }
         }
-        Some("export-graphs") => {
+        Some("snapshot") => {
             let ws = PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("."));
-            let brain = EuglenaBrain::with_workspace(&ws);
+            let mut brain = EuglenaBrain::with_workspace(&ws);
+            let inbox = ws.join("sensors").join("inbox");
+            if inbox.exists() {
+                scan_dir_into(&mut brain, &inbox);
+            }
+            brain.record_host_telemetry(0, 0, 0.0);
+            if let Err(e) = brain.save_all_state(&ws) {
+                eprintln!("snapshot error: {e}");
+                std::process::exit(1);
+            }
+            println!(
+                "committed binary NumericSnapshot + 4 rings to {}/innerworld (concepts={}, edges={}, couplings={})",
+                ws.display(),
+                brain.manifold.concepts.len(),
+                brain.manifold.edges.len(),
+                brain.manifold.couplings.len()
+            );
+        }
+        Some("export-graphs") | Some("export-debug") => {
+            let ws = PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("."));
+            let mut brain = EuglenaBrain::with_workspace(&ws);
+            if brain.files.is_empty() {
+                let inbox = ws.join("sensors").join("inbox");
+                if inbox.exists() {
+                    scan_dir_into(&mut brain, &inbox);
+                }
+            }
             let buf = brain.render_all_state();
-            if let Err(e) = buf.graphs.write_atomic(&ws) {
+            if args[1] == "export-debug" {
+                if let Err(e) = buf.write_atomic(&ws) {
+                    eprintln!("export-debug error: {e}");
+                    std::process::exit(1);
+                }
+            } else if let Err(e) = buf.graphs.write_atomic(&ws) {
                 eprintln!("export-graphs error: {e}");
                 std::process::exit(1);
             }
             println!(
-                "exported structured graphs to {}/innerworld/graphs (nodes={}, edges={}, files={})",
+                "exported opt-in graphs to {}/innerworld/graphs (nodes={}, edges={}, couplings={}, files={})",
                 ws.display(),
                 brain.manifold.concepts.len(),
                 brain.manifold.edges.len(),
+                brain.manifold.couplings.len(),
                 brain.files.len()
             );
         }
@@ -587,7 +650,7 @@ pub fn cli_main() {
 mod tests {
     use super::*;
     use crate::lexicon::{canonical_concept_id, canonical_id, FileInterpreter, PartOfSpeech, ToolRegistry};
-    use crate::loops::{thought_code, GROUND_CANONICAL};
+    use crate::loops::{priors_digest, thought_code, GROUND_CANONICAL};
     use crate::math_core::{
         ConceptId, DriveArbitrator, DriveMode, InteractionMode, KnowledgeManifold, NumericConcept,
         PosSimplex, PredictiveObserver, ProvenanceTag, RelTopology, RelationId, StopReason,
@@ -703,16 +766,20 @@ mod tests {
         let handle = spawn_self_analysis_thread(Arc::clone(&brain), ws.clone(), 120);
         for _ in 0..15 {
             thread::sleep(Duration::from_millis(100));
-            if ws.join("innerworld").join("sentiments.tsv").exists() {
+            if ws.join("innerworld/snapshot/concepts.f32.bin").exists() {
                 break;
             }
         }
         STOP_REQUESTED.store(true, Ordering::Relaxed);
         handle.join().unwrap();
 
-        assert!(ws.join("innerworld").join("dictionary_state.tsv").exists());
+        assert!(ws.join("innerworld/snapshot/concepts.f32.bin").exists());
+        assert!(ws.join("innerworld/rings/telemetry_ring.bin").exists());
+        assert!(ws.join("innerworld/rings/state_ring.bin").exists());
+        assert!(ws.join("innerworld/rings/audit_scalar_ring.bin").exists());
+        // Opt-in debug export writes TSV/JSON separately from primary binary snapshot
+        brain.read().unwrap().save_debug_exports(&ws).unwrap();
         assert!(ws.join("innerworld").join("sentiments.tsv").exists());
-        assert!(ws.join("innerworld").join("staging.tsv").exists());
         STOP_REQUESTED.store(false, Ordering::Relaxed);
         let _ = fs::remove_dir_all(&ws);
     }
@@ -820,6 +887,8 @@ mod tests {
         assert!(!promo_reply.contains("with=mallory") && !promo_reply.contains("speaker=mallory"));
 
         b2.save_all_state(&ws).unwrap();
+        assert!(ws.join("innerworld/snapshot/concepts.f32.bin").exists());
+        b2.save_debug_exports(&ws).unwrap();
         let gdir = ws.join("innerworld").join("graphs");
         assert!(gdir.join("nodes.tsv").exists());
         assert!(gdir.join("edges.tsv").exists());
@@ -870,7 +939,14 @@ mod tests {
         let out2 = b1.ingest_file(&doc).unwrap();
         assert!(matches!(out2, IngestOutcome::DeltaStored { revision: 2, added_clauses: 1, removed_clauses: 1, .. }));
         b1.save_all_state(&ws).unwrap();
-
+        // Verify primary binary bundle & rings exist on disk cleanly without forcing TSV
+        let sdir = ws.join("innerworld/snapshot");
+        let rdir = ws.join("innerworld/rings");
+        assert!(sdir.join("concepts.f32.bin").exists() && sdir.join("centroids.f32.bin").exists());
+        assert!(sdir.join("csr_graph.bin").exists() && sdir.join("attrs.bin").exists() && sdir.join("files_clauses.bin").exists());
+        assert!(rdir.join("telemetry_ring.bin").exists() && rdir.join("state_ring.bin").exists());
+        // Opt-in debug export verification
+        b1.save_debug_exports(&ws).unwrap();
         let snap = fs::read_to_string(ws.join("innerworld/dictionary_state.tsv")).unwrap();
         assert!(snap.contains("NODE_ATTR\t") && snap.contains("FILE_CLAUSE_SEQ\t") && snap.contains("FILE_DELTA\t"));
         let gdir = ws.join("innerworld/graphs");
@@ -881,6 +957,7 @@ mod tests {
         assert!(deltas_tsv.contains("water extinguishes fire") && deltas_tsv.contains("fire causes heat"));
         assert!(gjson.contains("\"attrs\":{") && gjson.contains("\"deltas\":["));
 
+        // Cold restart hydrates purely from binary NumericSnapshot!
         let mut b2 = EuglenaBrain::with_workspace(&ws);
         let elena2 = &b2.manifold.concepts[&elena_id];
         assert!(elena2.attrs.get(&rel_id).map(|s| s.contains(&aunt_id) && s.contains(&sister_id)).unwrap_or(false));
@@ -982,14 +1059,68 @@ mod tests {
         assert!(updates > 0);
         assert_ne!(brain.manifold.concepts[&life_id].h, before_life_h);
 
-        // 5. Runtime state saves exclusively to innerworld/ (never mutating outsideworld priors)
+        // 5. Runtime state saves exclusively to innerworld/ binary snapshot + opt-in debug graph export
         let ws = PathBuf::from("/tmp/euglena_psychic_ws");
         let _ = fs::remove_dir_all(&ws);
         fs::create_dir_all(&ws).unwrap();
         brain.save_all_state(&ws).unwrap();
         assert!(!ws.join("outsideworld").exists());
+        assert!(ws.join("innerworld/snapshot/concepts.f32.bin").exists());
+        brain.save_debug_exports(&ws).unwrap();
         let gjson = fs::read_to_string(ws.join("innerworld/graphs/graph.json")).unwrap();
         assert!(gjson.contains("\"couplings\": [") && gjson.contains("\"provenance\":\"counterfactual\""));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn four_invariants_and_dream_anti_echo_ablation() {
+        let ws = PathBuf::from("/tmp/euglena_invariants_dream");
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("adn")).unwrap();
+        fs::create_dir_all(ws.join("outsideworld")).unwrap();
+        fs::create_dir_all(ws.join("sensors/inbox")).unwrap();
+        fs::write(ws.join("adn/morphemes-and-composition.tsv"), "PREFIX\tpre\ttemporal_before\tNoun,Verb,Adjective\n").unwrap();
+        fs::write(ws.join("outsideworld/world-ontology.tsv"), "CONCEPT\tfire\tNoun\tphysics\nCONCEPT\theat\tNoun\tphysics\nREL\tfire\tcauses\theat\n").unwrap();
+
+        let digest_before = priors_digest(&ws);
+        let mut b_dream = EuglenaBrain::with_workspace(&ws);
+        b_dream.ingest_content("chain.md", FileInterpreter::KnownRagText { format: "md".into() }, "Alpha triggers beta. Beta causes gamma. Gamma signals omega.").unwrap();
+        b_dream.ask_as("mallory", "xkq9z brrr44 qz9x1 m99k2", None);
+
+        let mut b_no_dream = EuglenaBrain::new();
+        b_no_dream.manifold = b_dream.manifold.clone();
+
+        let eval_err = |m: &KnowledgeManifold| -> f32 {
+            let mut errs = Vec::new();
+            for &(s, r, d) in m.edges.keys() {
+                if let (Some(cs), Some(cd)) = (m.concepts.get(&s), m.concepts.get(&d)) {
+                    if cs.provenance != ProvenanceTag::Counterfactual && cd.provenance != ProvenanceTag::Counterfactual {
+                        errs.push((1.0 - m.transe_plausibility(s, r, d)).clamp(0.0, 2.0));
+                    }
+                }
+            }
+            errs.iter().sum::<f32>() / (errs.len().max(1) as f32)
+        };
+
+        let no_dream_err = eval_err(&b_no_dream.manifold);
+        let (bridges, _pruned, refined_ops, reported_imp) = b_dream.run_dream_cycle(4);
+        let dream_err = eval_err(&b_dream.manifold);
+        assert!(refined_ops > 0 && reported_imp >= 0.0);
+        assert!(dream_err <= no_dream_err + 1e-4, "dream replay should not degrade prediction error: dream={dream_err} no_dream={no_dream_err}");
+        assert!(bridges > 0, "expected Dream 2-hop hypotheses");
+        b_dream.save_all_state(&ws).unwrap();
+
+        let report = b_dream.verify_consistency_invariants(Some(&ws), Some(digest_before));
+        assert!(report.anchor_immutable && report.all_bounded && report.veto_sound && report.violations == 0, "report={report:?}");
+        assert!(b_dream.vector_delta_ring.latest().is_some());
+        assert!(b_dream.telemetry_ring.latest().is_some());
+        assert!(b_dream.state_ring.latest().is_some());
+        assert!(b_dream.audit_scalar_ring.latest().is_some());
+
+        let hydrated = EuglenaBrain::with_workspace(&ws);
+        assert_eq!(hydrated.files.len(), 1);
+        assert!(hydrated.telemetry_ring.count >= 1 && hydrated.vector_delta_ring.count >= 1);
+
         let _ = fs::remove_dir_all(&ws);
     }
 }

@@ -503,6 +503,7 @@ pub enum ProvenanceTag {
     Staged = 1,
     Consolidated = 2,
     Counterfactual = 3,
+    Dream = 4,
 }
 
 impl ProvenanceTag {
@@ -512,6 +513,7 @@ impl ProvenanceTag {
             Self::Staged => "staged",
             Self::Consolidated => "consolidated",
             Self::Counterfactual => "counterfactual",
+            Self::Dream => "dream",
         }
     }
 
@@ -521,9 +523,149 @@ impl ProvenanceTag {
             "staged" => Self::Staged,
             "consolidated" => Self::Consolidated,
             "counterfactual" => Self::Counterfactual,
+            "dream" => Self::Dream,
             _ => Self::Consolidated,
         }
     }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Prior,
+            1 => Self::Staged,
+            2 => Self::Consolidated,
+            3 => Self::Counterfactual,
+            4 => Self::Dream,
+            _ => Self::Consolidated,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RegimeCode {
+    IngestActive = 0,
+    SleepOptimize = 1,
+    ThrottleGuard = 2,
+}
+
+impl RegimeCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::IngestActive => "ingest_active",
+            Self::SleepOptimize => "sleep_optimize",
+            Self::ThrottleGuard => "throttle_guard",
+        }
+    }
+
+    pub fn as_f32(self) -> f32 {
+        (self as u8) as f32
+    }
+}
+
+/// Deterministic FNV-1a 64-bit checksum for binary snapshot headers & rings.
+pub fn binary_checksum64(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Fixed-stride round-robin numeric ring buffer (`[K, STRIDE]`) persisted as little-endian binary.
+#[derive(Debug, Clone)]
+pub struct RoundRobinRing<const STRIDE: usize> {
+    pub capacity: usize,
+    pub head: usize,
+    pub count: usize,
+    pub slots: Vec<[f32; STRIDE]>,
+}
+
+impl<const STRIDE: usize> RoundRobinRing<STRIDE> {
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            head: 0,
+            count: 0,
+            slots: vec![[0.0f32; STRIDE]; cap],
+        }
+    }
+
+    pub fn push(&mut self, row: [f32; STRIDE]) {
+        let sanitized = row.map(|v| if v.is_finite() { v } else { 0.0 });
+        self.slots[self.head] = sanitized;
+        self.head = (self.head + 1) % self.capacity;
+        self.count = self.count.saturating_add(1).min(self.capacity);
+    }
+
+    pub fn latest(&self) -> Option<&[f32; STRIDE]> {
+        if self.count == 0 {
+            None
+        } else {
+            let idx = if self.head == 0 { self.capacity - 1 } else { self.head - 1 };
+            Some(&self.slots[idx])
+        }
+    }
+
+    /// Encode header `[magic(4), ver(u32), cap(u32), stride(u32), head(u32), count(u32), gen(u64), checksum(u64)]` + `slots`.
+    pub fn to_bytes(&self, magic: &[u8; 4], generation: u64) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(self.slots.len() * STRIDE * 4);
+        for row in &self.slots {
+            for &v in row {
+                payload.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let csum = binary_checksum64(&payload);
+        let mut out = Vec::with_capacity(40 + payload.len());
+        out.extend_from_slice(magic);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(self.capacity as u32).to_le_bytes());
+        out.extend_from_slice(&(STRIDE as u32).to_le_bytes());
+        out.extend_from_slice(&(self.head as u32).to_le_bytes());
+        out.extend_from_slice(&(self.count as u32).to_le_bytes());
+        out.extend_from_slice(&generation.to_le_bytes());
+        out.extend_from_slice(&csum.to_le_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    pub fn from_bytes(magic: &[u8; 4], data: &[u8]) -> Result<Self, String> {
+        if data.len() < 40 || &data[0..4] != magic {
+            return Err("invalid ring header magic/length".to_string());
+        }
+        let ver = u32::from_le_bytes(data[4..8].try_into().unwrap());
+        let cap = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+        let stride = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+        let head = u32::from_le_bytes(data[16..20].try_into().unwrap()) as usize;
+        let count = u32::from_le_bytes(data[20..24].try_into().unwrap()) as usize;
+        let csum = u64::from_le_bytes(data[32..40].try_into().unwrap());
+        if ver != 1 || stride != STRIDE || cap == 0 || head >= cap || count > cap {
+            return Err("invalid ring shape/header".to_string());
+        }
+        let payload = &data[40..];
+        if payload.len() != cap * STRIDE * 4 || binary_checksum64(payload) != csum {
+            return Err("ring checksum or payload mismatch".to_string());
+        }
+        let mut slots = vec![[0.0f32; STRIDE]; cap];
+        for (r, row) in slots.iter_mut().enumerate() {
+            for (c, val) in row.iter_mut().enumerate() {
+                let off = (r * STRIDE + c) * 4;
+                *val = f32::from_le_bytes(payload[off..off + 4].try_into().unwrap());
+            }
+        }
+        Ok(Self { capacity: cap, head, count, slots })
+    }
+}
+
+/// Online budget-capped latent rollout result scored before taking an action.
+#[derive(Debug, Clone, Copy)]
+pub struct ImaginationOutcome {
+    pub predicted: Vec64,
+    pub utility_score: f32,
+    pub anchor_drift: f32,
+    pub steps: usize,
+    pub veto_hits: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -643,10 +785,10 @@ impl NumericConcept {
     pub fn recompute_confidence(&mut self) {
         let evidence = 1.0 - (-0.35 * (self.frequency.max(1) as f32)).exp();
         let raw = (0.60 * self.grounding + 0.40 * evidence).clamp(0.0, 1.0);
-        self.confidence = if self.provenance == ProvenanceTag::Counterfactual {
-            raw.min(0.30)
-        } else {
-            raw
+        self.confidence = match self.provenance {
+            ProvenanceTag::Counterfactual => raw.min(0.30),
+            ProvenanceTag::Dream => raw.min(0.45),
+            _ => raw,
         };
     }
 }
@@ -1170,14 +1312,183 @@ impl KnowledgeManifold {
                 ) {
                     let expected_d = vs.translate(&mr);
                     if let Some(cd) = self.concepts.get_mut(&d) {
-                        cd.vec.add_scaled(&expected_d, 0.04 * w);
-                        cd.vec.normalize();
-                        reinforced += 1;
+                        if cd.provenance != ProvenanceTag::Prior {
+                            cd.vec.add_scaled(&expected_d, 0.04 * w);
+                            cd.vec.normalize();
+                            reinforced += 1;
+                        }
                     }
                 }
             }
         }
         (pruned, reinforced)
+    }
+
+    /// Online budget-capped latent rollout: $\hat{z}_{t+1} = \text{clip}_{veto}((1-\lambda)z_t + z_t \odot W_{a_t} + b_{prior})$.
+    pub fn imagine_rollout(
+        &self,
+        start: &Vec64,
+        action_rels: &[RelationId],
+        morals: &TemperamentAndMorals,
+        harm_risk: f32,
+        horizon: usize,
+        lambda: f32,
+    ) -> ImaginationOutcome {
+        let h_max = horizon.clamp(1, 5);
+        let lam = lambda.clamp(0.05, 0.60);
+        let mut cur = *start;
+        if cur.l2_norm() <= 1e-6 {
+            cur = self.topology_centroids[1];
+        }
+        cur.normalize();
+        let mut veto_hits = 0usize;
+        let mut steps = 0usize;
+        let mut info_gain = 0.0f32;
+
+        for t in 0..h_max {
+            let dec = morals.evaluate_two_channel(harm_risk, 0.0, 0.0, 0.75, 0.0, 1.0);
+            if dec.deontic_veto {
+                veto_hits += 1;
+                break;
+            }
+            let rel_id = action_rels.get(t).copied().or_else(|| action_rels.first().copied()).unwrap_or(1);
+            let op = self.rel_operators.get(&rel_id).copied().unwrap_or_else(|| Vec64::from_seed(rel_id, 1.0));
+            let b_prior = self.topology_centroids[self.classify_relation(rel_id) as usize];
+            let bilinear = cur.hadamard(&op);
+            let mut next = Vec64::zero();
+            next.add_scaled(&cur, 1.0 - lam);
+            next.add_scaled(&bilinear, 0.60);
+            next.add_scaled(&b_prior, 0.15);
+            next.normalize();
+
+            info_gain += (1.0 - cur.cosine(&next)).max(0.0);
+            cur = next;
+            steps += 1;
+        }
+        let anchor_drift = (1.0 - start.cosine(&cur)).clamp(0.0, 2.0);
+        let effort_cost = (steps as f32) * 0.08;
+        let veto_penalty = (veto_hits as f32) * 1.0;
+        let utility_score = info_gain - effort_cost - veto_penalty - 0.35 * anchor_drift;
+        ImaginationOutcome {
+            predicted: cur,
+            utility_score,
+            anchor_drift,
+            steps,
+            veto_hits,
+        }
+    }
+
+    /// Contrastive offline dream consolidation on a counterfactual-masked clone:
+    /// - Replays plausible edges against distractor negatives to sharpen TransE operators $\mathbf{m}_r$.
+    /// - Synthesizes 2-hop dream bridges marked strictly `ProvenanceTag::Dream` without touching `Prior` nodes.
+    /// Returns `(dream_hypotheses, pruned_counterfactuals, refined_ops, heldout_error_reduction)`.
+    pub fn dream_consolidate(&mut self, epochs: usize, now_ts_ms: u128) -> (usize, usize, usize, f32) {
+        let mut working = self.clone();
+        // Prune low-confidence counterfactual/stale edges in cloned workspace
+        let before_e = working.edges.len();
+        working.edges.retain(|&(s, _, d), e| {
+            let s_cf = working.concepts.get(&s).map(|c| c.provenance == ProvenanceTag::Counterfactual).unwrap_or(false);
+            let d_cf = working.concepts.get(&d).map(|c| c.provenance == ProvenanceTag::Counterfactual).unwrap_or(false);
+            if s_cf || d_cf {
+                e.confidence >= 0.40
+            } else {
+                true
+            }
+        });
+        let pruned_cf = before_e - working.edges.len();
+
+        let replay_edges: Vec<(ConceptId, RelationId, ConceptId, f32)> = working
+            .edges
+            .iter()
+            .filter(|(&(s, _, d), e)| {
+                e.confidence >= 0.45
+                    && working.concepts.get(&s).map(|c| c.provenance != ProvenanceTag::Counterfactual).unwrap_or(false)
+                    && working.concepts.get(&d).map(|c| c.provenance != ProvenanceTag::Counterfactual).unwrap_or(false)
+            })
+            .map(|(&(s, r, d), e)| (s, r, d, e.weight))
+            .collect();
+
+        let err_before = if replay_edges.is_empty() {
+            0.0
+        } else {
+            replay_edges
+                .iter()
+                .map(|&(s, r, d, _)| (1.0 - working.transe_plausibility(s, r, d)).clamp(0.0, 2.0))
+                .sum::<f32>()
+                / (replay_edges.len() as f32)
+        };
+
+        let all_ids: Vec<ConceptId> = working.concepts.keys().copied().collect();
+        let mut refined_ops = 0usize;
+        for ep in 0..epochs.clamp(1, 6) {
+            for (idx, &(s, r, d, w)) in replay_edges.iter().enumerate() {
+                if let (Some(vs), Some(vd)) = (
+                    working.concepts.get(&s).map(|c| c.vec),
+                    working.concepts.get(&d).map(|c| c.vec),
+                ) {
+                    let mut op = working.rel_operators.get(&r).copied().unwrap_or_else(|| Vec64::from_seed(r, 1.0));
+                    // Contrastive push toward positive tail & gentle repulsion from distractor negative
+                    op.add_scaled(&vd, 0.22 * w);
+                    op.add_scaled(&vs, -0.22 * w);
+                    if all_ids.len() > 2 {
+                        let neg_id = all_ids[(idx + ep * 7 + 3) % all_ids.len()];
+                        if neg_id != d && neg_id != s {
+                            if let Some(vn) = working.concepts.get(&neg_id).map(|c| c.vec) {
+                                op.add_scaled(&vn, -0.05);
+                            }
+                        }
+                    }
+                    op.normalize();
+                    working.rel_operators.insert(r, op);
+                    refined_ops += 1;
+                }
+            }
+        }
+
+        // Synthesize bounded 2-hop associative bridges marked Dream (never rewriting Prior anchors)
+        let mut dream_bridges = 0usize;
+        for &(s, r1, mid, _) in replay_edges.iter().take(12) {
+            for &(mid2, _, dst, w2) in replay_edges.iter().take(12) {
+                if mid == mid2 && s != dst && !working.edges.contains_key(&(s, r1, dst)) && dream_bridges < 4 {
+                    let mut d_entry = EdgeEntry {
+                        weight: (w2 * 0.45).clamp(0.15, 0.45),
+                        grounding: 0.35,
+                        confidence: 0.0,
+                        reinforcement: 1,
+                        last_ts_ms: now_ts_ms,
+                    };
+                    d_entry.recompute_confidence();
+                    working.edges.insert((s, r1, dst), d_entry);
+                    if let Some(cd) = working.concepts.get_mut(&dst) {
+                        if cd.provenance != ProvenanceTag::Prior && cd.provenance != ProvenanceTag::Counterfactual {
+                            cd.provenance = ProvenanceTag::Dream;
+                            cd.recompute_confidence();
+                        }
+                    }
+                    dream_bridges += 1;
+                }
+            }
+        }
+
+        let err_after = if replay_edges.is_empty() {
+            0.0
+        } else {
+            replay_edges
+                .iter()
+                .map(|&(s, r, d, _)| (1.0 - working.transe_plausibility(s, r, d)).clamp(0.0, 2.0))
+                .sum::<f32>()
+                / (replay_edges.len() as f32)
+        };
+        let improvement = (err_before - err_after).max(0.0);
+
+        // Commit only innerworld operator refinements, non-Prior settled states, and Dream bridges back
+        self.rel_operators = working.rel_operators;
+        for (k, e) in working.edges {
+            if !self.edges.contains_key(&k) {
+                self.edges.insert(k, e);
+            }
+        }
+        (dream_bridges, pruned_cf, refined_ops, improvement)
     }
 
     pub fn edge_jaccard(

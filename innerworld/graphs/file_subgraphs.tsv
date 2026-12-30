@@ -1,3 +1,0 @@
-# FORMAT euglena_file_subgraphs v1
-# FILE_EDGE	file_path	src_id	src	rel	dst_id	dst	weight	plausibility
-# DELTA_EDGE	file_path	rev	op	src	rel	dst
