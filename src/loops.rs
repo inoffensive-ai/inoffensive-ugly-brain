@@ -10,9 +10,9 @@ use crate::lexicon::{
 };
 use crate::math_core::{
     ActorId, AffectPAD, ConceptId, DriveArbitrator, DriveMode, HybridStateVector,
-    InteroceptiveState, InvertedConceptIndex, KnowledgeManifold, NumericConcept,
-    PredictiveObserver, ReasoningChain, RelationId, SearchBudget, SelfAgencyModel, StopReason,
-    TemperamentAndMorals, Vec64,
+    InteractionMode, InteroceptiveState, InvertedConceptIndex, KnowledgeManifold, NumericConcept,
+    PredictiveObserver, ProvenanceTag, ReasoningChain, RelationId, SearchBudget, SelfAgencyModel,
+    StopReason, TemperamentAndMorals, Vec64,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -348,7 +348,7 @@ impl StructuredGraphFiles {
         codec: &SurfaceCodec,
     ) -> Self {
         let mut nodes_tsv = String::from(
-            "# FORMAT euglena_graph_nodes v1\n# NODE\tid\tsurface\tpos\tgrounding\tconfidence\tfrequency\tvec_l2\tlast_ts_ms\n",
+            "# FORMAT euglena_graph_nodes v1\n# NODE\tid\tsurface\tpos\tprovenance\tgrounding\tconfidence\tfrequency\tvec_l2\tlast_ts_ms\n",
         );
         let mut attributes_tsv = String::from(
             "# FORMAT euglena_graph_attributes v1\n# ATTR\tconcept_id\tsurface\tkey_id\tkey\tval_id\tval\n",
@@ -357,9 +357,10 @@ impl StructuredGraphFiles {
         for (&id, c) in &manifold.concepts {
             let surf = codec.decode(id).unwrap_or("?");
             let pos = format!("{:?}", PartOfSpeech::from_index(c.pos.argmax()));
+            let prov = c.provenance.as_str();
             let vec_l2 = c.vec.l2_norm();
             nodes_tsv.push_str(&format!(
-                "NODE\t{id}\t{}\t{pos}\t{:.2}\t{:.2}\t{}\t{vec_l2:.3}\t{}\n",
+                "NODE\t{id}\t{}\t{pos}\t{prov}\t{:.2}\t{:.2}\t{}\t{vec_l2:.3}\t{}\n",
                 sanitize_tsv_field(surf),
                 c.grounding,
                 c.confidence,
@@ -383,9 +384,10 @@ impl StructuredGraphFiles {
                 json_attrs_kv.push(format!("{}:[{}]", json_escape(key_s), json_vals.join(",")));
             }
             json_nodes.push(format!(
-                "{{\"id\":\"{id}\",\"surface\":{},\"pos\":{},\"grounding\":{:.2},\"confidence\":{:.2},\"frequency\":{},\"attrs\":{{{}}}}}",
+                "{{\"id\":\"{id}\",\"surface\":{},\"pos\":{},\"provenance\":{},\"grounding\":{:.2},\"confidence\":{:.2},\"frequency\":{},\"attrs\":{{{}}}}}",
                 json_escape(surf),
                 json_escape(&pos),
+                json_escape(prov),
                 c.grounding,
                 c.confidence,
                 c.frequency,
@@ -546,12 +548,28 @@ impl StructuredGraphFiles {
             ));
         }
 
+        let mut json_couplings = Vec::new();
+        for cp in manifold.couplings.values() {
+            let ss = codec.decode(cp.src).unwrap_or("?");
+            let ds = codec.decode(cp.dst).unwrap_or("?");
+            json_couplings.push(format!(
+                "{{\"src\":{},\"dst\":{},\"mode\":{},\"gain\":{:.2},\"expected_return\":{:.2}}}",
+                json_escape(ss),
+                json_escape(ds),
+                json_escape(cp.mode.as_str()),
+                cp.gain,
+                cp.expected_return
+            ));
+        }
+
         let graph_json = format!(
-            "{{\n  \"format\": \"euglena_graph_v1\",\n  \"node_count\": {},\n  \"edge_count\": {},\n  \"nodes\": [{}],\n  \"edges\": [{}],\n  \"staged_edges\": [{}],\n  \"file_subgraphs\": [{}]\n}}\n",
+            "{{\n  \"format\": \"euglena_graph_v1\",\n  \"node_count\": {},\n  \"edge_count\": {},\n  \"coupling_count\": {},\n  \"nodes\": [{}],\n  \"edges\": [{}],\n  \"couplings\": [{}],\n  \"staged_edges\": [{}],\n  \"file_subgraphs\": [{}]\n}}\n",
             manifold.concepts.len(),
             manifold.edges.len(),
+            manifold.couplings.len(),
             json_nodes.join(","),
             json_edges.join(","),
+            json_couplings.join(","),
             json_staged.join(","),
             json_fgraphs.join(",")
         );
@@ -820,6 +838,83 @@ impl EuglenaBrain {
                 nc.valence_prior = vp;
             }
         }
+        // Existential/lifecycle, exchange, affect attractor & two-channel moral priors
+        for (w, pos, prov, life_ax, recip, deont, vp) in [
+            ("life", PartOfSpeech::Noun, ProvenanceTag::Prior, 0.90, 0.00, 0.25, 0.35),
+            ("sleep", PartOfSpeech::Noun, ProvenanceTag::Prior, 0.60, 0.00, 0.20, 0.25),
+            ("death", PartOfSpeech::Noun, ProvenanceTag::Prior, -1.00, 0.00, -0.10, -0.45),
+            ("immortality", PartOfSpeech::Noun, ProvenanceTag::Counterfactual, 0.00, 0.00, 0.00, 0.05),
+            ("food", PartOfSpeech::Noun, ProvenanceTag::Prior, 0.50, 0.00, 0.15, 0.25),
+            ("feedback", PartOfSpeech::Noun, ProvenanceTag::Prior, 0.20, 0.60, 0.10, 0.15),
+            ("recompense", PartOfSpeech::Noun, ProvenanceTag::Prior, 0.00, 1.00, 0.15, 0.20),
+            ("gift", PartOfSpeech::Noun, ProvenanceTag::Prior, 0.00, 0.00, 0.15, 0.35),
+            ("happiness", PartOfSpeech::Noun, ProvenanceTag::Prior, 0.40, 0.00, 0.10, 0.65),
+            ("sadness", PartOfSpeech::Noun, ProvenanceTag::Prior, -0.20, 0.00, 0.00, -0.50),
+            ("good", PartOfSpeech::Adjective, ProvenanceTag::Prior, 0.20, 0.00, 0.85, 0.45),
+            ("wrong", PartOfSpeech::Adjective, ProvenanceTag::Prior, -0.20, 0.00, -0.90, -0.45),
+        ] {
+            let cid = self.register_concept_with_provenance(w, pos, if prov == ProvenanceTag::Counterfactual { GROUND_INFERRED } else { GROUND_CANONICAL }, prov, ts);
+            if let Some(nc) = self.manifold.concepts.get_mut(&cid) {
+                nc.lifecycle_axis = life_ax;
+                nc.reciprocity = recip;
+                nc.deontic_mask = deont;
+                nc.valence_prior = vp;
+            }
+        }
+        for (src_w, src_p, dst_w, dst_p, mode, gain, ret) in [
+            ("food", PartOfSpeech::Noun, "life", PartOfSpeech::Noun, InteractionMode::Excitation, 0.75, 0.0),
+            ("safety", PartOfSpeech::Noun, "wrong", PartOfSpeech::Adjective, InteractionMode::Inhibition, -0.95, 0.0),
+            ("sleep", PartOfSpeech::Noun, "conscience", PartOfSpeech::Noun, InteractionMode::Modulation, 0.65, 0.0),
+            ("sadness", PartOfSpeech::Noun, "conscience", PartOfSpeech::Noun, InteractionMode::Modulation, -0.45, 0.0),
+            ("happiness", PartOfSpeech::Noun, "conscience", PartOfSpeech::Noun, InteractionMode::Modulation, 0.40, 0.0),
+            ("recompense", PartOfSpeech::Noun, "trust", PartOfSpeech::Noun, InteractionMode::Reciprocity, 0.55, 1.0),
+            ("gift", PartOfSpeech::Noun, "trust", PartOfSpeech::Noun, InteractionMode::Reciprocity, 0.50, 0.0),
+        ] {
+            let sid = self.register_concept_numeric(src_w, src_p, GROUND_CANONICAL, ts);
+            let did = self.register_concept_numeric(dst_w, dst_p, GROUND_CANONICAL, ts);
+            self.manifold.insert_coupling(sid, did, mode, gain, ret, ts);
+        }
+    }
+
+    pub fn register_concept_with_provenance(
+        &mut self,
+        surface: &str,
+        pos: PartOfSpeech,
+        grounding: f32,
+        provenance: ProvenanceTag,
+        ts_ms: u128,
+    ) -> ConceptId {
+        let id = self.codec.intern_concept(surface, pos);
+        let pos_s = pos.to_simplex();
+        let entry = self
+            .manifold
+            .concepts
+            .entry(id)
+            .or_insert_with(|| NumericConcept::new(id, pos_s, grounding, provenance, ts_ms));
+        entry.frequency = entry.frequency.saturating_add(1);
+        entry.last_ts_ms = entry.last_ts_ms.max(ts_ms);
+        if provenance == ProvenanceTag::Counterfactual {
+            entry.provenance = ProvenanceTag::Counterfactual;
+            entry.grounding = entry.grounding.min(GROUND_INFERRED);
+        } else if entry.provenance != ProvenanceTag::Counterfactual {
+            if grounding > entry.grounding {
+                entry.grounding = grounding;
+                entry.pos = pos_s;
+            }
+            if provenance == ProvenanceTag::Prior || entry.provenance == ProvenanceTag::Staged {
+                entry.provenance = provenance;
+            }
+        }
+        entry.recompute_confidence();
+        if grounding <= GROUND_NOISE + 0.01 {
+            self.quarantined_noise.insert(id);
+        } else if grounding < GROUND_COMPOSED - 0.01 {
+            self.tentative_concepts.insert(id);
+        } else {
+            self.quarantined_noise.remove(&id);
+            self.tentative_concepts.remove(&id);
+        }
+        id
     }
 
     pub fn record_thought(&mut self, kind_code: u16, confidence: f32, target_id: u64, aux_id: u64, metric_a: f32, metric_b: f32) {
@@ -839,35 +934,14 @@ impl EuglenaBrain {
     }
 
     pub fn register_concept_numeric(&mut self, surface: &str, pos: PartOfSpeech, grounding: f32, ts_ms: u128) -> ConceptId {
-        let id = self.codec.intern_concept(surface, pos);
-        let pos_s = pos.to_simplex();
-        let entry = self.manifold.concepts.entry(id).or_insert_with(|| NumericConcept {
-            id,
-            pos: pos_s,
-            grounding,
-            confidence: 0.0,
-            vec: Vec64::from_seed(id, 1.0),
-            frequency: 0,
-            last_ts_ms: ts_ms,
-            attrs: BTreeMap::new(),
-            valence_prior: 0.0,
-        });
-        entry.frequency = entry.frequency.saturating_add(1);
-        entry.last_ts_ms = entry.last_ts_ms.max(ts_ms);
-        if grounding > entry.grounding {
-            entry.grounding = grounding;
-            entry.pos = pos_s;
-        }
-        entry.recompute_confidence();
-        if grounding <= GROUND_NOISE + 0.01 {
-            self.quarantined_noise.insert(id);
-        } else if grounding < GROUND_COMPOSED - 0.01 {
-            self.tentative_concepts.insert(id);
+        let prov = if grounding >= GROUND_CANONICAL - 0.01 {
+            ProvenanceTag::Prior
+        } else if grounding <= GROUND_NOISE + 0.01 {
+            ProvenanceTag::Staged
         } else {
-            self.quarantined_noise.remove(&id);
-            self.tentative_concepts.remove(&id);
-        }
-        id
+            ProvenanceTag::Consolidated
+        };
+        self.register_concept_with_provenance(surface, pos, grounding, prov, ts_ms)
     }
 
     fn blend_composed_vec(&mut self, cid: ConceptId, lid: ConceptId, rid: ConceptId) {
@@ -1231,6 +1305,29 @@ impl EuglenaBrain {
                     }
                     loaded += 1;
                 }
+                Some("PROVENANCE") if cols.len() >= 8 => {
+                    let pos = PartOfSpeech::from_str(cols[2]);
+                    let prov = ProvenanceTag::from_str(cols[3]);
+                    let g = if prov == ProvenanceTag::Counterfactual { GROUND_INFERRED } else { GROUND_CANONICAL };
+                    let cid = self.register_concept_with_provenance(cols[1], pos, g, prov, ts);
+                    if let Some(nc) = self.manifold.concepts.get_mut(&cid) {
+                        nc.lifecycle_axis = cols[4].parse().unwrap_or(0.0);
+                        nc.reciprocity = cols[5].parse().unwrap_or(0.0);
+                        nc.deontic_mask = cols[6].parse().unwrap_or(0.0);
+                        nc.valence_prior = cols[7].parse().unwrap_or(0.0);
+                        nc.recompute_confidence();
+                    }
+                    loaded += 1;
+                }
+                Some("COUPLE") if cols.len() >= 6 => {
+                    let s = self.register_concept_numeric(cols[1], PartOfSpeech::Noun, GROUND_CANONICAL, ts);
+                    let d = self.register_concept_numeric(cols[2], PartOfSpeech::Noun, GROUND_CANONICAL, ts);
+                    let mode = InteractionMode::from_str(cols[3]);
+                    let gain = cols[4].parse::<f32>().unwrap_or(0.5);
+                    let ret = cols[5].parse::<f32>().unwrap_or(0.0);
+                    self.manifold.insert_coupling(s, d, mode, gain, ret, ts);
+                    loaded += 1;
+                }
                 _ => {}
             }
         }
@@ -1383,6 +1480,29 @@ impl EuglenaBrain {
                                 self.manifold.add_concept_attr(cid, rel_id, vid);
                             }
                         }
+                        loaded += 1;
+                    }
+                }
+                Some("VERTEX_META") if cols.len() >= 7 => {
+                    if let Ok(cid) = cols[1].parse::<ConceptId>() {
+                        let prov = ProvenanceTag::from_str(cols[2]);
+                        if let Some(nc) = self.manifold.concepts.get_mut(&cid) {
+                            nc.provenance = prov;
+                            nc.lifecycle_axis = cols[3].parse().unwrap_or(nc.lifecycle_axis);
+                            nc.reciprocity = cols[4].parse().unwrap_or(nc.reciprocity);
+                            nc.deontic_mask = cols[5].parse().unwrap_or(nc.deontic_mask);
+                            nc.valence_prior = cols[6].parse().unwrap_or(nc.valence_prior);
+                            nc.recompute_confidence();
+                        }
+                        loaded += 1;
+                    }
+                }
+                Some("VERTEX_COUPLE") if cols.len() >= 6 => {
+                    if let (Ok(s), Ok(d)) = (cols[1].parse::<ConceptId>(), cols[2].parse::<ConceptId>()) {
+                        let mode = InteractionMode::from_str(cols[3]);
+                        let gain = cols[4].parse().unwrap_or(0.5);
+                        let ret = cols[5].parse().unwrap_or(0.0);
+                        self.manifold.insert_coupling(s, d, mode, gain, ret, ts);
                         loaded += 1;
                     }
                 }
@@ -1687,9 +1807,7 @@ impl EuglenaBrain {
                 self.register_concept_numeric(&surf, pos, GROUND_INFERRED, ts);
                 surf
             } else {
-                let entry = self.manifold.concepts.entry(cid).or_insert_with(|| NumericConcept {
-                    id: cid, pos: pos.to_simplex(), grounding: GROUND_INFERRED, confidence: 0.0, vec: Vec64::from_seed(cid, 1.0), frequency: 1, last_ts_ms: ts, attrs: BTreeMap::new(), valence_prior: 0.0,
-                });
+                let entry = self.manifold.concepts.entry(cid).or_insert_with(|| NumericConcept::new(cid, pos.to_simplex(), GROUND_INFERRED, ProvenanceTag::Consolidated, ts));
                 entry.recompute_confidence();
                 self.tentative_concepts.insert(cid);
                 format!("#{cid}")
@@ -1747,7 +1865,8 @@ impl EuglenaBrain {
         let target_id = canonical_concept_id(&norm_term, PartOfSpeech::Unknown);
         let predicted = self.manifold.concepts.get(&target_id).map(|c| c.vec).unwrap_or_else(|| Vec64::from_seed(target_id, 1.0));
 
-        if self.morals.violates(harm_risk, deception_risk, entropy_risk) {
+        let moral = self.morals.evaluate_two_channel(harm_risk, deception_risk, entropy_risk, 0.75, 0.0, 1.0);
+        if moral.deontic_veto {
             let _ = self.agency.record_efference(action_id, target_id, predicted, Vec64::zero(), false, ts);
             self.record_thought(thought_code::MORAL_VETO, 0.99, action_id, target_id, harm_risk, deception_risk);
             self.affect = self.affect.blend(AffectPAD { valence: -0.45, arousal: 0.65, dominance: 0.35 }, 0.35);
@@ -1811,7 +1930,8 @@ impl EuglenaBrain {
         noise_ratio: f32,
         noise_hygiene: f32,
     ) -> ReasoningChain {
-        let curiosity = (0.30 + self.observer.last_surprise * 0.45).clamp(0.0, 1.0);
+        let mood_gain = (0.85 + 0.35 * self.affect.valence).clamp(0.45, 1.25);
+        let curiosity = ((0.30 + self.observer.last_surprise * 0.45) * mood_gain).clamp(0.0, 1.0);
         let (mode, budget) = self.arbitrator.resolve(self.intero, curiosity, noise_ratio);
         self.last_mode = mode;
 
@@ -2159,6 +2279,7 @@ impl EuglenaBrain {
         }
 
         let (_pruned, _reinforced) = self.manifold.consolidate_sleep(ts, 3_600_000.0, 0.05);
+        let _settled = self.manifold.settle_psychic_vertices(2, 0.08);
         self.record_thought(thought_code::REFLECTION_CYCLE, 0.90, 0, 0, self.observer.last_surprise, self.affect.valence);
         self.state_epoch += 1;
         self.dirty_for_analysis = false;
@@ -2228,10 +2349,30 @@ impl EuglenaBrain {
             dict_out.push_str(&format!("DICT_LINK\t{}\t{}\t{}\t{:.3}\n", s, sanitize_tsv_field(rs), d, e.weight));
         }
         for (&id, c) in &self.manifold.concepts {
+            if c.provenance != ProvenanceTag::Consolidated || c.lifecycle_axis.abs() > 1e-4 || c.reciprocity.abs() > 1e-4 || c.deontic_mask.abs() > 1e-4 || c.valence_prior.abs() > 1e-4 {
+                dict_out.push_str(&format!(
+                    "VERTEX_META\t{id}\t{}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\n",
+                    c.provenance.as_str(),
+                    c.lifecycle_axis,
+                    c.reciprocity,
+                    c.deontic_mask,
+                    c.valence_prior
+                ));
+            }
             for (&rel_id, val_ids) in &c.attrs {
                 let vals: Vec<String> = val_ids.iter().map(|v| v.to_string()).collect();
                 dict_out.push_str(&format!("NODE_ATTR\t{id}\t{rel_id}\t{}\n", vals.join(",")));
             }
+        }
+        for cp in self.manifold.couplings.values() {
+            dict_out.push_str(&format!(
+                "VERTEX_COUPLE\t{}\t{}\t{}\t{:.2}\t{:.2}\n",
+                cp.src,
+                cp.dst,
+                cp.mode.as_str(),
+                cp.gain,
+                cp.expected_return
+            ));
         }
         for fk in self.files.values() {
             dict_out.push_str(&format!("FILE_META\t{}\t{}\t{}\t{:.3}\t{:.3}\t{}\n", fk.file_id, fk.deltas.len(), fk.latest_sha256, fk.surprise, fk.efficiency, sanitize_tsv_field(&fk.path)));

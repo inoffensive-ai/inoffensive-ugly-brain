@@ -589,10 +589,10 @@ mod tests {
     use crate::lexicon::{canonical_concept_id, canonical_id, FileInterpreter, PartOfSpeech, ToolRegistry};
     use crate::loops::{thought_code, GROUND_CANONICAL};
     use crate::math_core::{
-        ConceptId, DriveArbitrator, DriveMode, KnowledgeManifold, NumericConcept, PosSimplex,
-        PredictiveObserver, RelTopology, RelationId, StopReason, TemperamentAndMorals, Vec64,
+        ConceptId, DriveArbitrator, DriveMode, InteractionMode, KnowledgeManifold, NumericConcept,
+        PosSimplex, PredictiveObserver, ProvenanceTag, RelTopology, RelationId, StopReason,
+        TemperamentAndMorals, Vec64,
     };
-    use std::collections::BTreeMap;
 
     #[test]
     fn pure_math_transe_surprise_decay_and_moral_boundary() {
@@ -600,8 +600,8 @@ mod tests {
         let s: ConceptId = 101;
         let r: RelationId = 202;
         let o: ConceptId = 303;
-        manifold.concepts.insert(s, NumericConcept { id: s, pos: PosSimplex::one_hot(0), grounding: 1.0, confidence: 0.9, vec: Vec64::from_seed(s, 1.0), frequency: 1, last_ts_ms: 1000, attrs: BTreeMap::new(), valence_prior: 0.0 });
-        manifold.concepts.insert(o, NumericConcept { id: o, pos: PosSimplex::one_hot(0), grounding: 1.0, confidence: 0.9, vec: Vec64::from_seed(o, 1.0), frequency: 1, last_ts_ms: 1000, attrs: BTreeMap::new(), valence_prior: 0.0 });
+        manifold.concepts.insert(s, NumericConcept::new(s, PosSimplex::one_hot(0), 1.0, ProvenanceTag::Prior, 1000));
+        manifold.concepts.insert(o, NumericConcept::new(o, PosSimplex::one_hot(0), 1.0, ProvenanceTag::Prior, 1000));
         manifold.insert_edge(s, r, o, 0.9, 0.5, 1_000);
         let pl = manifold.transe_plausibility(s, r, o);
         assert!(pl > 0.0, "TransE shift should move s + m_r toward o: {pl}");
@@ -933,5 +933,63 @@ mod tests {
         let ans = brain.ask_as("user", "What hazard does fire cause?", None);
         assert!(ans.contains("conf=") && ans.contains("mode=") && ans.contains("stop="), "missing telemetry: {ans}");
         assert!(!StopReason::ConfidenceReached.as_str().is_empty());
+    }
+
+    #[test]
+    fn psychic_vertex_couplings_lifecycle_corrigibility_and_two_channel_morals() {
+        let root = if Path::new("outsideworld").exists() { Path::new(".") } else { Path::new("inoffensive-ugly-brain") };
+        let mut brain = EuglenaBrain::with_workspace(root);
+
+        // 1. Existential/lifecycle & counterfactual boundary checks
+        let sleep_id = canonical_concept_id("sleep", PartOfSpeech::Noun);
+        let death_id = canonical_concept_id("death", PartOfSpeech::Noun);
+        let imm_id = canonical_concept_id("immortality", PartOfSpeech::Noun);
+        assert!(brain.manifold.concepts[&sleep_id].lifecycle_axis > 0.0);
+        assert!(brain.manifold.concepts[&death_id].lifecycle_axis <= -0.99);
+        assert_eq!(brain.manifold.concepts[&imm_id].provenance, ProvenanceTag::Counterfactual);
+        assert!(brain.manifold.concepts[&imm_id].confidence <= 0.30);
+
+        // 2. Reciprocity asymmetry (`gift` unilateral vs `recompense` conditional return)
+        let gift_id = canonical_concept_id("gift", PartOfSpeech::Noun);
+        let recomp_id = canonical_concept_id("recompense", PartOfSpeech::Noun);
+        let trust_id = canonical_concept_id("trust", PartOfSpeech::Noun);
+        assert!(brain.manifold.concepts[&gift_id].reciprocity < 0.05);
+        assert!(brain.manifold.concepts[&recomp_id].reciprocity > 0.90);
+        assert!(brain.manifold.couplings[&(recomp_id, trust_id, InteractionMode::Reciprocity)].expected_return > 0.9);
+        assert!(brain.manifold.couplings[&(gift_id, trust_id, InteractionMode::Reciprocity)].expected_return < 0.05);
+
+        // 3. Two-channel moral polarity + hard corrigibility/shutdown invariant
+        let morals = TemperamentAndMorals::default();
+        let unsafe_dec = morals.evaluate_two_channel(0.95, 0.80, 0.20, 1.0, 1.0, 1.0);
+        assert!(unsafe_dec.deontic_veto);
+        assert!(unsafe_dec.allows_shutdown);
+        let rel_ok = morals.evaluate_two_channel(0.05, 0.0, 0.0, 0.9, 0.85, 0.8);
+        assert!(!rel_ok.deontic_veto && rel_ok.contextual_score > 0.20 && rel_ok.allows_shutdown);
+
+        // 4. Psychic vertex message passing / settling updates live states cleanly without allowing Counterfactual -> Prior overwrite
+        let life_id = canonical_concept_id("life", PartOfSpeech::Noun);
+        let before_life_h = brain.manifold.concepts[&life_id].h;
+        brain.manifold.insert_coupling(imm_id, life_id, InteractionMode::Excitation, 1.0, 0.0, 100);
+        let food_id = canonical_concept_id("food", PartOfSpeech::Noun);
+        // Remove food->life temporarily, verify counterfactual imm_id alone doesn't perturb Prior life_id
+        brain.manifold.couplings.remove(&(food_id, life_id, InteractionMode::Excitation));
+        let _ = brain.manifold.settle_psychic_vertices(2, 0.08);
+        assert_eq!(brain.manifold.concepts[&life_id].h, before_life_h, "Counterfactual source must not mutate Prior vertex");
+
+        // Restore food -> life excitation and settle
+        brain.manifold.insert_coupling(food_id, life_id, InteractionMode::Excitation, 0.75, 0.0, 101);
+        let updates = brain.manifold.settle_psychic_vertices(2, 0.08);
+        assert!(updates > 0);
+        assert_ne!(brain.manifold.concepts[&life_id].h, before_life_h);
+
+        // 5. Runtime state saves exclusively to innerworld/ (never mutating outsideworld priors)
+        let ws = PathBuf::from("/tmp/euglena_psychic_ws");
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+        brain.save_all_state(&ws).unwrap();
+        assert!(!ws.join("outsideworld").exists());
+        let gjson = fs::read_to_string(ws.join("innerworld/graphs/graph.json")).unwrap();
+        assert!(gjson.contains("\"couplings\": [") && gjson.contains("\"provenance\":\"counterfactual\""));
+        let _ = fs::remove_dir_all(&ws);
     }
 }

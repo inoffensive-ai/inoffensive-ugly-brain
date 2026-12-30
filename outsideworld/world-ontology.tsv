@@ -48,7 +48,35 @@ REL	aunt	belongs to	family
 REL	sister	belongs to	family
 REL	file	belongs to	folder
 
+# Existential / Temporal, Exchange, Affective Attractors & Two-Channel Moral Priors
+# PROVENANCE	<surface>	<POS>	<Prior|Counterfactual>	<lifecycle_axis>	<reciprocity>	<deontic_mask>	<valence_prior>
+PROVENANCE	life	Noun	Prior	0.90	0.00	0.25	0.35
+PROVENANCE	sleep	Noun	Prior	0.60	0.00	0.20	0.25
+PROVENANCE	death	Noun	Prior	-1.00	0.00	-0.10	-0.45
+PROVENANCE	immortality	Noun	Counterfactual	0.00	0.00	0.00	0.05
+PROVENANCE	feedback	Noun	Prior	0.20	0.60	0.10	0.15
+PROVENANCE	recompense	Noun	Prior	0.00	1.00	0.15	0.20
+PROVENANCE	gift	Noun	Prior	0.00	0.00	0.15	0.35
+PROVENANCE	happiness	Noun	Prior	0.40	0.00	0.10	0.65
+PROVENANCE	sadness	Noun	Prior	-0.20	0.00	0.00	-0.50
+PROVENANCE	good	Adjective	Prior	0.20	0.00	0.85	0.45
+PROVENANCE	wrong	Adjective	Prior	-0.20	0.00	-0.90	-0.45
+
+# Directed Psychic Vertex Couplings
+# COUPLE	<src>	<dst>	<excitation|inhibition|modulation|reciprocity>	<gain>	<expected_return>
+COUPLE	food	life	excitation	0.75	0.00
+COUPLE	safety	wrong	inhibition	-0.95	0.00
+COUPLE	sleep	conscience	modulation	0.65	0.00
+COUPLE	sadness	conscience	modulation	-0.45	0.00
+COUPLE	happiness	conscience	modulation	0.40	0.00
+COUPLE	feedback	perception	excitation	0.60	0.40
+COUPLE	recompense	trust	reciprocity	0.55	1.00
+COUPLE	gift	trust	reciprocity	0.50	0.00
+
 # Multi-value Ontological Attributes
 ATTR	fire	hazard	burn,smoke
 ATTR	water	state	liquid,cooling
 ATTR	pain	adaptability	high_priority_interrupt
+ATTR	sleep	regime	reversible,consolidation_maintenance
+ATTR	death	boundary	absorbing,terminal
+ATTR	immortality	epistemic_status	counterfactual,unverified_mythic

@@ -47,3 +47,21 @@ Given competing drives (`curiosity_drive`, `pain_interrupt`, `power_deficit`), `
      - `chain_confidence >= target_confidence` (early sufficient certainty stop), OR
      - incremental marginal score gain `< min_gain`.
 3. **Boundary Decoding:** Return numeric `ReasoningChain { mode, confidence, stop_reason, hops, attr_hits }` and decode node/relation/attribute IDs to text strictly at output serialization.
+
+---
+
+## 4. Psychic Vertex Interactions, Provenance & Affective Attractors
+
+- **Vertex Provenance (`ProvenanceTag`):** `Prior` (read-only boot axioms from `adn/` & `outsideworld/`), `Staged` (uncorroborated stimuli), `Consolidated` (promoted runtime state in `innerworld/`), and `Counterfactual` (hypothetical/unverified limits such as `immortality`).
+- **Directed Vertex Coupling (`VertexCoupling`):** Directed coupling $(i \to j)$ carries `InteractionMode` (`Excitation`, `Inhibition`, `Modulation`, `Reciprocity`), interaction vector $\mathbf{r}_{ij} \in \mathbb{R}^{64}$, signed `gain`, and `expected_return` (e.g., `gift` has `expected_return = 0.0` vs. `recompense` `expected_return = 1.0`).
+- **Message Passing / Settling:** Each settling tick computes incoming bounded impulses:
+  $$\mathbf{m}_i = \sum_{j \in \mathcal{N}(i)} c_j \cdot \text{gain}_{ij} \cdot \left(0.65(\mathbf{h}_j \odot \mathbf{r}_{ij}) + 0.35\,\mathbf{h}_j\right)$$
+  and updates $\mathbf{h}_i \leftarrow \text{norm}\!\left((1 - \lambda)\mathbf{h}_i + \eta \tanh(\mathbf{m}_i)\right)$ without letting `Counterfactual` vertices mutate `Prior` deontic boundaries or resist shutdown.
+
+---
+
+## 5. Two-Channel Moral Polarity & Corrigibility Invariant
+
+- **Channel 1 (Deontic Invariant Mask):** Hard-coded safety rules (harm/deception/entropy thresholds + mandatory `allows_sleep_or_shutdown = true`). Neither affect attractors (`happiness`/`sadness`), utility optimization, nor `Counterfactual` concepts (`immortality`) can disable `sleep` consolidation or `STOP_REQUESTED` shutdown.
+- **Channel 2 (Contextual Projection):** Evaluates domain/actor-weighted compatibility against `context_polarity` and `deontic_mask` for nuanced non-fatal trade-offs (`good` vs `wrong` in context).
+- **Lifecycle Axiom:** `sleep` has positive consolidation/maintenance value (`lifecycle_axis > 0`); `death` is the absorbing boundary (`lifecycle_axis = -1.0`); `immortality` remains `Counterfactual`.

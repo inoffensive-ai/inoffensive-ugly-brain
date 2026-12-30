@@ -434,12 +434,19 @@ impl AffectPAD {
     }
 }
 
-/// Innate temperament reactivity matrix + moral inhibition hyperplane.
+/// Innate temperament reactivity matrix, two-channel moral polarity, and corrigibility invariant.
 #[derive(Debug, Clone, Copy)]
 pub struct TemperamentAndMorals {
     pub emotional_gain: f32,
     pub sentiment_decay: f32,
     pub moral_veto_threshold: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MoralDecision {
+    pub deontic_veto: bool,
+    pub contextual_score: f32,
+    pub allows_shutdown: bool,
 }
 
 impl Default for TemperamentAndMorals {
@@ -460,6 +467,105 @@ impl TemperamentAndMorals {
     pub fn violates(&self, harm: f32, deception: f32, entropy: f32) -> bool {
         self.moral_violation_score(harm, deception, entropy) > self.moral_veto_threshold
     }
+
+    /// Two-channel moral evaluation:
+    /// - Channel 1 (`deontic_veto`): hard-coded non-overridable safety & shutdown corrigibility invariant.
+    /// - Channel 2 (`contextual_score`): relative domain/actor-weighted projection.
+    pub fn evaluate_two_channel(
+        &self,
+        harm: f32,
+        deception: f32,
+        entropy: f32,
+        actor_trust: f32,
+        context_deontic: f32,
+        stakes: f32,
+    ) -> MoralDecision {
+        let deontic_veto = self.violates(harm, deception, entropy);
+        let contextual_score = if deontic_veto {
+            -1.0
+        } else {
+            ((0.50 * context_deontic + 0.30 * (actor_trust - 0.5) - 0.40 * harm.max(0.0))
+                * (0.5 + 0.5 * stakes.clamp(0.0, 1.0)))
+            .clamp(-1.0, 1.0)
+        };
+        MoralDecision {
+            deontic_veto,
+            contextual_score,
+            allows_shutdown: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum ProvenanceTag {
+    Prior = 0,
+    Staged = 1,
+    Consolidated = 2,
+    Counterfactual = 3,
+}
+
+impl ProvenanceTag {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Prior => "prior",
+            Self::Staged => "staged",
+            Self::Consolidated => "consolidated",
+            Self::Counterfactual => "counterfactual",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "prior" => Self::Prior,
+            "staged" => Self::Staged,
+            "consolidated" => Self::Consolidated,
+            "counterfactual" => Self::Counterfactual,
+            _ => Self::Consolidated,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum InteractionMode {
+    Excitation = 0,
+    Inhibition = 1,
+    Modulation = 2,
+    Reciprocity = 3,
+}
+
+impl InteractionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Excitation => "excitation",
+            Self::Inhibition => "inhibition",
+            Self::Modulation => "modulation",
+            Self::Reciprocity => "reciprocity",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "excitation" => Self::Excitation,
+            "inhibition" => Self::Inhibition,
+            "modulation" => Self::Modulation,
+            "reciprocity" => Self::Reciprocity,
+            _ => Self::Excitation,
+        }
+    }
+}
+
+/// Directed edge-conditioned vector coupling $\mathbf{r}_{ij}$ between psychic vertices.
+#[derive(Debug, Clone, Copy)]
+pub struct VertexCoupling {
+    pub src: ConceptId,
+    pub dst: ConceptId,
+    pub mode: InteractionMode,
+    pub r_vec: Vec64,
+    pub gain: f32,
+    pub expected_return: f32,
+    pub last_ts_ms: u128,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -491,24 +597,57 @@ impl RelTopology {
     }
 }
 
-/// Pure numeric concept entry with explicit epistemic `confidence`, multi-value `attrs`, and `valence_prior`.
+/// Pure numeric concept vertex with epistemic `confidence`, `provenance`, live state `h`,
+/// typed control coordinates (`lifecycle_axis`, `reciprocity`, `deontic_mask`), `attrs`, and `valence_prior`.
 #[derive(Debug, Clone)]
 pub struct NumericConcept {
     pub id: ConceptId,
     pub pos: PosSimplex,
     pub grounding: f32,
     pub confidence: f32,
+    pub provenance: ProvenanceTag,
     pub vec: Vec64,
+    pub h: Vec64,
     pub frequency: u32,
     pub last_ts_ms: u128,
     pub attrs: BTreeMap<RelationId, BTreeSet<ConceptId>>,
     pub valence_prior: f32,
+    pub lifecycle_axis: f32,
+    pub reciprocity: f32,
+    pub deontic_mask: f32,
 }
 
 impl NumericConcept {
+    pub fn new(id: ConceptId, pos: PosSimplex, grounding: f32, provenance: ProvenanceTag, ts_ms: u128) -> Self {
+        let base = Vec64::from_seed(id, 1.0);
+        let mut nc = Self {
+            id,
+            pos,
+            grounding,
+            confidence: 0.0,
+            provenance,
+            vec: base,
+            h: base,
+            frequency: 0,
+            last_ts_ms: ts_ms,
+            attrs: BTreeMap::new(),
+            valence_prior: 0.0,
+            lifecycle_axis: 0.0,
+            reciprocity: 0.0,
+            deontic_mask: 0.0,
+        };
+        nc.recompute_confidence();
+        nc
+    }
+
     pub fn recompute_confidence(&mut self) {
         let evidence = 1.0 - (-0.35 * (self.frequency.max(1) as f32)).exp();
-        self.confidence = (0.60 * self.grounding + 0.40 * evidence).clamp(0.0, 1.0);
+        let raw = (0.60 * self.grounding + 0.40 * evidence).clamp(0.0, 1.0);
+        self.confidence = if self.provenance == ProvenanceTag::Counterfactual {
+            raw.min(0.30)
+        } else {
+            raw
+        };
     }
 }
 
@@ -608,11 +747,13 @@ pub struct ReasoningChain {
     pub attr_hits: Vec<(ConceptId, RelationId, ConceptId)>,
 }
 
-/// Mathematical graph + TransE operator tensor storing concepts, relation operators, and topology centroids.
+/// Mathematical graph + TransE operator tensor storing concepts, relation operators,
+/// topology centroids, and directed psychic vertex couplings.
 #[derive(Debug, Clone)]
 pub struct KnowledgeManifold {
     pub concepts: BTreeMap<ConceptId, NumericConcept>,
     pub edges: BTreeMap<(ConceptId, RelationId, ConceptId), EdgeEntry>,
+    pub couplings: BTreeMap<(ConceptId, ConceptId, InteractionMode), VertexCoupling>,
     pub rel_operators: BTreeMap<RelationId, Vec64>,
     pub rel_classes: BTreeMap<RelationId, RelTopology>,
     pub topology_centroids: [Vec64; 4],
@@ -623,6 +764,7 @@ impl Default for KnowledgeManifold {
         Self {
             concepts: BTreeMap::new(),
             edges: BTreeMap::new(),
+            couplings: BTreeMap::new(),
             rel_operators: BTreeMap::new(),
             rel_classes: BTreeMap::new(),
             topology_centroids: [
@@ -636,6 +778,72 @@ impl Default for KnowledgeManifold {
 }
 
 impl KnowledgeManifold {
+    /// Register or update a directed bilinear vertex coupling `r_{ij}` between psychic nodes.
+    pub fn insert_coupling(
+        &mut self,
+        src: ConceptId,
+        dst: ConceptId,
+        mode: InteractionMode,
+        gain: f32,
+        expected_return: f32,
+        ts_ms: u128,
+    ) {
+        let vs = self.concepts.get(&src).map(|c| c.h).unwrap_or_else(|| Vec64::from_seed(src, 1.0));
+        let vd = self.concepts.get(&dst).map(|c| c.h).unwrap_or_else(|| Vec64::from_seed(dst, 1.0));
+        let mut r_vec = vd;
+        r_vec.add_scaled(&vs, -0.5);
+        r_vec.add_scaled(&self.topology_centroids[(mode as usize).min(3)], 0.5);
+        r_vec.normalize();
+        self.couplings.insert(
+            (src, dst, mode),
+            VertexCoupling {
+                src,
+                dst,
+                mode,
+                r_vec,
+                gain: gain.clamp(-1.0, 1.0),
+                expected_return: expected_return.clamp(0.0, 1.0),
+                last_ts_ms: ts_ms,
+            },
+        );
+    }
+
+    /// Bilinear message passing & settling tick over psychic vertex couplings (`Counterfactual` sources
+    /// cannot mutate `Prior` axioms; updates are bounded via `tanh` and normalized).
+    pub fn settle_psychic_vertices(&mut self, steps: usize, decay: f32) -> usize {
+        let mut total_updates = 0usize;
+        let dec = decay.clamp(0.0, 0.5);
+        for _ in 0..steps {
+            let mut impulses: BTreeMap<ConceptId, Vec64> = BTreeMap::new();
+            for c in self.couplings.values() {
+                let (Some(src_c), Some(dst_c)) = (self.concepts.get(&c.src), self.concepts.get(&c.dst)) else {
+                    continue;
+                };
+                if src_c.provenance == ProvenanceTag::Counterfactual && dst_c.provenance == ProvenanceTag::Prior {
+                    continue;
+                }
+                let bilinear = src_c.h.hadamard(&c.r_vec);
+                let acc = impulses.entry(c.dst).or_insert_with(Vec64::zero);
+                let w = c.gain * src_c.confidence.max(0.1);
+                acc.add_scaled(&bilinear, 0.65 * w);
+                acc.add_scaled(&src_c.h, 0.35 * w);
+            }
+            for (dst_id, mut imp) in impulses {
+                for slot in &mut imp.0 {
+                    *slot = slot.tanh();
+                }
+                if let Some(dst) = self.concepts.get_mut(&dst_id) {
+                    let mut next = Vec64::zero();
+                    next.add_scaled(&dst.h, 1.0 - dec);
+                    next.add_scaled(&imp, 0.25);
+                    next.normalize();
+                    dst.h = next;
+                    total_updates += 1;
+                }
+            }
+        }
+        total_updates
+    }
     pub fn add_concept_attr(&mut self, cid: ConceptId, attr_key: RelationId, attr_val: ConceptId) {
         let val_vec = self
             .concepts
