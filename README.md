@@ -50,6 +50,7 @@
 | [adn/](./adn/README.md) | Genetic semantic tokenization rules (vs. LLM byte tokens), morpheme/compound validity (`pre + conscience -> preconscience`), unknown & random noise resolution |
 | [outsideworld/](./outsideworld/README.md) | Grounded canonical real-life concepts, sensory phenomena, kinship, artifacts, and causal laws ([world-ontology.tsv](./outsideworld/world-ontology.tsv)) |
 | [innerworld/](./innerworld/README.md) | Internal thoughts, working hypotheses, unresolved/tentative words, noise quarantine, and dictionary snapshot ([thoughts.tsv](./innerworld/thoughts.tsv)) |
+| [sensors/](./sensors/README.md) | Sensory input folder (`sensors/inbox/`) watched via `inotify` for arriving files |
 | [euglena.rs](./euglena.rs) | Pure-Rust `std` adaptive folder organism: `inotify` wakeup + exponential sleep, Vector+Graph dictionary, `adn` composition, diff-only RAG, equivalence & QA |
 
 ---

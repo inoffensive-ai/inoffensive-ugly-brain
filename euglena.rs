@@ -158,10 +158,13 @@ impl Drop for InotifyWatcher {
 }
 
 fn is_ignored_name(p: &Path) -> bool {
-    p.file_name()
+    let fname_ignored = p
+        .file_name()
         .and_then(|s| s.to_str())
         .map(|s| s.starts_with('.') || s.ends_with(".tmp") || s.ends_with(".swp"))
-        .unwrap_or(false)
+        .unwrap_or(false);
+    let inner_output = p.components().any(|c| c.as_os_str() == "innerworld");
+    fname_ignored || inner_output
 }
 
 // ============================================================================
@@ -1840,7 +1843,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
         Some("watch") => {
-            let dir = PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("."));
+            let dir = PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("sensors/inbox"));
             let ws = PathBuf::from(args.get(3).map(|s| s.as_str()).unwrap_or("."));
             if let Err(e) = watch_folder(&dir, &ws) {
                 eprintln!("euglena watch error: {e}");
