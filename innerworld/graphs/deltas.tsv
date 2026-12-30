@@ -1,0 +1,2 @@
+# FORMAT euglena_graph_deltas v1
+# FILE_DELTA	file_path	rev	ts_ms	sha256	added_clauses	removed_clauses	added_edges	removed_edges	delta_concepts

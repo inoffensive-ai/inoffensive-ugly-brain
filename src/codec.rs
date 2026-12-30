@@ -15,7 +15,7 @@ pub struct EncodedToken {
 
 #[derive(Debug, Clone)]
 pub struct EncodedClause {
-    pub raw: String,
+    pub token_ids: Vec<ConceptId>,
     pub tokens: Vec<EncodedToken>,
     pub subject_ids: Vec<ConceptId>,
     pub predicate_ids: Vec<ConceptId>,
@@ -105,6 +105,14 @@ impl SurfaceCodec {
 
     pub fn decode(&self, id: u64) -> Option<&str> {
         self.id_to_surface.get(&id).map(String::as_str)
+    }
+
+    pub fn decode_clause(&self, token_ids: &[ConceptId]) -> String {
+        token_ids
+            .iter()
+            .filter_map(|id| self.decode(*id))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// Map surface valence cues into a numerical `AffectPAD` impulse rather than string sentiment labels.
@@ -202,6 +210,29 @@ impl SurfaceCodec {
             }
         }
         None
+    }
+
+    /// Compute numeric delta/diff intent activation strictly from encoded `ConceptId` tokens.
+    pub fn delta_intent_score(&self, token_ids: &[ConceptId]) -> f32 {
+        use crate::adn::canonical_concept_id;
+        const TERMS: &[&str] = &["changed", "change", "diff", "delta", "modified", "updated"];
+        let mut hits = 0usize;
+        for &cid in token_ids {
+            let matched = TERMS.iter().any(|t| {
+                cid == canonical_concept_id(t, PartOfSpeech::Verb)
+                    || cid == canonical_concept_id(t, PartOfSpeech::Noun)
+                    || cid == canonical_concept_id(t, PartOfSpeech::Adjective)
+                    || cid == canonical_concept_id(t, PartOfSpeech::Unknown)
+            });
+            if matched {
+                hits += 1;
+            }
+        }
+        if hits == 0 {
+            0.0
+        } else {
+            ((hits as f32) * 0.5).min(1.0)
+        }
     }
 }
 

@@ -12,7 +12,8 @@ use crate::codec::{
 use crate::graph_export::StructuredGraphFiles;
 use crate::math_model::{
     ActorId, AffectPAD, ConceptId, HybridStateVector, InvertedConceptIndex, KnowledgeManifold,
-    NumericConcept, PredictiveObserver, RelationId, SelfAgencyModel, TemperamentAndMorals, Vec64,
+    NumericConcept, PredictiveObserver, RelTopology, RelationId, SelfAgencyModel,
+    TemperamentAndMorals, Vec64,
 };
 use crate::persistence::{
     append_line_sync, atomic_write, export_tsv_to_sqlite, now_ms, sanitize_tsv_field, sha256_hex,
@@ -111,8 +112,8 @@ pub struct FileDelta {
     pub revision: u32,
     pub ts_ms: u128,
     pub sha256: String,
-    pub added_clauses: Vec<String>,
-    pub removed_clauses: Vec<String>,
+    pub added_clauses: Vec<Vec<ConceptId>>,
+    pub removed_clauses: Vec<Vec<ConceptId>>,
     pub added_edges: Vec<(ConceptId, RelationId, ConceptId)>,
     pub removed_edges: Vec<(ConceptId, RelationId, ConceptId)>,
     pub vector_delta: BTreeMap<ConceptId, f32>,
@@ -124,7 +125,7 @@ pub struct FileKnowledge {
     pub path: String,
     pub interpreter: FileInterpreter,
     pub latest_sha256: String,
-    pub latest_clauses: Vec<String>,
+    pub clause_seqs: Vec<Vec<ConceptId>>,
     pub encoded_clauses: Vec<EncodedClause>,
     pub blob: HybridStateVector,
     pub edges_weight: BTreeMap<(ConceptId, RelationId, ConceptId), f32>,
@@ -324,6 +325,68 @@ impl EuglenaBrain {
         for w in ["and", "or", "but", "then", "if", "when", "because", "while"] {
             self.register_concept_numeric(w, PartOfSpeech::Conjunction, GROUND_CANONICAL, ts);
         }
+
+        // Seed canonical delta/diff intent concepts so intent scoring works in pure ID space
+        for (w, pos) in [
+            ("changed", PartOfSpeech::Verb),
+            ("change", PartOfSpeech::Noun),
+            ("diff", PartOfSpeech::Noun),
+            ("delta", PartOfSpeech::Noun),
+            ("modified", PartOfSpeech::Verb),
+            ("updated", PartOfSpeech::Verb),
+        ] {
+            self.register_concept_numeric(w, pos, GROUND_CANONICAL, ts);
+        }
+
+        // Bind numeric relation topology centroids (replacing string classification switches)
+        for (rel, topo) in [
+            ("is a", RelTopology::Taxonomic),
+            ("belongs to", RelTopology::Taxonomic),
+            ("causes", RelTopology::Causal),
+            ("leads to", RelTopology::Causal),
+            ("extinguishes", RelTopology::Causal),
+            ("nourishes", RelTopology::Causal),
+            ("signals", RelTopology::Causal),
+            ("wakes", RelTopology::Causal),
+            ("triggers", RelTopology::Causal),
+            ("creates", RelTopology::Causal),
+            ("connects", RelTopology::Causal),
+            ("maximizes", RelTopology::Causal),
+            ("minimizes", RelTopology::Causal),
+            ("derived_from", RelTopology::Morphological),
+        ] {
+            let rid = self.register_concept_numeric(rel, PartOfSpeech::Relation, GROUND_CANONICAL, ts);
+            self.manifold.bind_relation_topology(rid, topo);
+        }
+
+        // Seed numeric valence priors on canonical concepts for manifold affect computation
+        for (w, pos, vp) in [
+            ("thanks", PartOfSpeech::Noun, 0.30f32),
+            ("good", PartOfSpeech::Adjective, 0.25),
+            ("great", PartOfSpeech::Adjective, 0.30),
+            ("learn", PartOfSpeech::Verb, 0.22),
+            ("trust", PartOfSpeech::Noun, 0.28),
+            ("harmony", PartOfSpeech::Noun, 0.30),
+            ("harmonizes", PartOfSpeech::Verb, 0.28),
+            ("help", PartOfSpeech::Verb, 0.22),
+            ("love", PartOfSpeech::Verb, 0.35),
+            ("safety", PartOfSpeech::Noun, 0.25),
+            ("error", PartOfSpeech::Noun, -0.32),
+            ("fail", PartOfSpeech::Verb, -0.30),
+            ("wrong", PartOfSpeech::Adjective, -0.28),
+            ("broken", PartOfSpeech::Adjective, -0.30),
+            ("noise", PartOfSpeech::Noun, -0.25),
+            ("pain", PartOfSpeech::Noun, -0.30),
+            ("bad", PartOfSpeech::Adjective, -0.28),
+            ("stop", PartOfSpeech::Verb, -0.20),
+            ("conflict", PartOfSpeech::Noun, -0.28),
+            ("danger", PartOfSpeech::Noun, -0.32),
+        ] {
+            let cid = self.register_concept_numeric(w, pos, GROUND_CANONICAL, ts);
+            if let Some(nc) = self.manifold.concepts.get_mut(&cid) {
+                nc.valence_prior = vp;
+            }
+        }
     }
 
     pub fn record_thought(
@@ -367,6 +430,8 @@ impl EuglenaBrain {
             vec: Vec64::from_seed(id, 1.0),
             frequency: 0,
             last_ts_ms: ts_ms,
+            attrs: BTreeMap::new(),
+            valence_prior: 0.0,
         });
         entry.frequency = entry.frequency.saturating_add(1);
         entry.last_ts_ms = entry.last_ts_ms.max(ts_ms);
@@ -736,13 +801,15 @@ impl EuglenaBrain {
                             encoded_attrs.push((subj, rel_id, val_id));
                             edges.push((subj, rel_id, val_id));
                             self.manifold.insert_edge(subj, rel_id, val_id, 0.90, GROUND_CANONICAL, ts_now);
+                            self.manifold.add_concept_attr(subj, rel_id, val_id);
                         }
                     }
                 }
             }
 
+            let token_ids: Vec<ConceptId> = raw_tokens.iter().map(|t| t.concept_id).collect();
             clauses.push(EncodedClause {
-                raw: trimmed.to_string(),
+                token_ids,
                 tokens: raw_tokens,
                 subject_ids,
                 predicate_ids,
@@ -823,6 +890,7 @@ impl EuglenaBrain {
                     for v in cols[3].split(',').map(str::trim).filter(|s| !s.is_empty()) {
                         let o = self.register_concept_numeric(v, PartOfSpeech::Noun, GROUND_CANONICAL, ts);
                         self.manifold.insert_edge(s, r, o, 0.95, GROUND_CANONICAL, ts);
+                        self.manifold.add_concept_attr(s, r, o);
                     }
                     loaded += 1;
                 }
@@ -833,6 +901,137 @@ impl EuglenaBrain {
         Ok(loaded)
     }
 
+    fn serialize_clause_seqs(seqs: &[Vec<ConceptId>]) -> String {
+        seqs.iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(","))
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    fn parse_clause_seqs(s: &str) -> Vec<Vec<ConceptId>> {
+        s.split(';')
+            .map(str::trim)
+            .filter(|chunk| !chunk.is_empty())
+            .map(|chunk| {
+                chunk
+                    .split(',')
+                    .filter_map(|id| id.trim().parse::<ConceptId>().ok())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .collect()
+    }
+
+    fn serialize_edge_triples(edges: &[(ConceptId, RelationId, ConceptId)]) -> String {
+        edges
+            .iter()
+            .map(|(s, r, d)| format!("{s}:{r}:{d}"))
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    fn parse_edge_triples(s: &str) -> Vec<(ConceptId, RelationId, ConceptId)> {
+        s.split(';')
+            .filter_map(|part| {
+                let mut it = part.trim().split(':');
+                let a = it.next()?.parse::<ConceptId>().ok()?;
+                let b = it.next()?.parse::<RelationId>().ok()?;
+                let c = it.next()?.parse::<ConceptId>().ok()?;
+                Some((a, b, c))
+            })
+            .collect()
+    }
+
+    fn serialize_vec_delta(vd: &BTreeMap<ConceptId, f32>) -> String {
+        vd.iter()
+            .map(|(cid, w)| format!("{cid}:{w:.4}"))
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    fn parse_vec_delta(s: &str) -> BTreeMap<ConceptId, f32> {
+        let mut out = BTreeMap::new();
+        for part in s.split(';') {
+            let mut it = part.trim().split(':');
+            if let (Some(k), Some(v)) = (it.next(), it.next()) {
+                if let (Ok(cid), Ok(w)) = (k.parse::<ConceptId>(), v.parse::<f32>()) {
+                    out.insert(cid, w);
+                }
+            }
+        }
+        out
+    }
+
+    fn hydrate_clause_from_ids(&self, token_ids: &[ConceptId]) -> EncodedClause {
+        let mut tokens = Vec::with_capacity(token_ids.len());
+        for &cid in token_ids {
+            if let Some(nc) = self.manifold.concepts.get(&cid) {
+                let pos = PartOfSpeech::from_index(nc.pos.argmax());
+                let ns = if nc.grounding <= GROUND_NOISE + 0.01 { 0.95 } else { 0.0 };
+                tokens.push(EncodedToken {
+                    concept_id: cid,
+                    pos,
+                    pos_simplex: nc.pos,
+                    noise_score: ns,
+                });
+            } else {
+                let pos = PartOfSpeech::Noun;
+                tokens.push(EncodedToken {
+                    concept_id: cid,
+                    pos,
+                    pos_simplex: pos.to_simplex(),
+                    noise_score: 0.0,
+                });
+            }
+        }
+        let verb_pos = tokens
+            .iter()
+            .position(|t| matches!(t.pos, PartOfSpeech::Verb | PartOfSpeech::Relation));
+        let mut subject_ids = Vec::new();
+        let mut predicate_ids = Vec::new();
+        let mut object_ids = Vec::new();
+        for (idx, tok) in tokens.iter().enumerate() {
+            match verb_pos {
+                Some(vp) if idx < vp => {
+                    if tok.pos.is_entity_like() {
+                        subject_ids.push(tok.concept_id);
+                    }
+                }
+                Some(vp) if idx == vp => predicate_ids.push(tok.concept_id),
+                Some(_) => {
+                    if tok.pos.is_entity_like() {
+                        object_ids.push(tok.concept_id);
+                    } else if tok.pos == PartOfSpeech::Verb {
+                        predicate_ids.push(tok.concept_id);
+                    }
+                }
+                None => {
+                    if tok.pos.is_entity_like() {
+                        subject_ids.push(tok.concept_id);
+                    }
+                }
+            }
+        }
+        let mut edges = Vec::new();
+        if let Some(&pred_id) = predicate_ids.first() {
+            for &s in &subject_ids {
+                for &o in &object_ids {
+                    edges.push((s, pred_id, o));
+                }
+            }
+        }
+        EncodedClause {
+            token_ids: token_ids.to_vec(),
+            tokens,
+            subject_ids,
+            predicate_ids,
+            object_ids,
+            edges,
+            inline_attrs: Vec::new(),
+        }
+    }
+
     pub fn load_snapshot(&mut self, path: &Path) -> Result<usize, String> {
         let content = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         if !content.contains("# FORMAT euglena_math_state v3") && !content.contains("# FORMAT euglena_state v2") {
@@ -840,7 +1039,9 @@ impl EuglenaBrain {
         }
         let ts = now_ms();
         let mut loaded = 0usize;
-        let mut pending_clauses: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        let mut pending_raw_clauses: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        let mut pending_seq_clauses: BTreeMap<u64, Vec<Vec<ConceptId>>> = BTreeMap::new();
+        let mut pending_deltas: BTreeMap<u64, Vec<FileDelta>> = BTreeMap::new();
         let mut pending_files: Vec<(u64, u32, String, f32, f32, String)> = Vec::new();
         for line in content.lines() {
             let trimmed = line.trim();
@@ -880,6 +1081,16 @@ impl EuglenaBrain {
                         loaded += 1;
                     }
                 }
+                Some("NODE_ATTR") if cols.len() >= 4 => {
+                    if let (Ok(cid), Ok(rel_id)) = (cols[1].parse::<ConceptId>(), cols[2].parse::<RelationId>()) {
+                        for val_s in cols[3].split(',').map(str::trim).filter(|v| !v.is_empty()) {
+                            if let Ok(vid) = val_s.parse::<ConceptId>() {
+                                self.manifold.add_concept_attr(cid, rel_id, vid);
+                            }
+                        }
+                        loaded += 1;
+                    }
+                }
                 Some("FILE_META") if cols.len() >= 7 => {
                     if let Ok(fid) = cols[1].parse::<u64>() {
                         let rev = cols[2].parse::<u32>().unwrap_or(1);
@@ -890,39 +1101,84 @@ impl EuglenaBrain {
                         pending_files.push((fid, rev, sha, surp, eff, fpath));
                     }
                 }
+                Some("FILE_CLAUSE_SEQ") if cols.len() >= 3 => {
+                    if let Ok(fid) = cols[1].parse::<u64>() {
+                        let seq: Vec<ConceptId> = cols[2]
+                            .split(',')
+                            .filter_map(|s| s.trim().parse::<ConceptId>().ok())
+                            .collect();
+                        if !seq.is_empty() {
+                            pending_seq_clauses.entry(fid).or_default().push(seq);
+                        }
+                    }
+                }
                 Some("FILE_CLAUSE") if cols.len() >= 3 => {
                     if let Ok(fid) = cols[1].parse::<u64>() {
-                        pending_clauses.entry(fid).or_default().push(cols[2].to_string());
+                        pending_raw_clauses.entry(fid).or_default().push(cols[2].to_string());
+                    }
+                }
+                Some("FILE_DELTA") if cols.len() >= 10 => {
+                    if let Ok(fid) = cols[1].parse::<u64>() {
+                        let revision = cols[2].parse::<u32>().unwrap_or(1);
+                        let d_ts = cols[3].parse::<u128>().unwrap_or(ts);
+                        let d_sha = cols[4].to_string();
+                        let added_clauses = Self::parse_clause_seqs(cols[5]);
+                        let removed_clauses = Self::parse_clause_seqs(cols[6]);
+                        let added_edges = Self::parse_edge_triples(cols[7]);
+                        let removed_edges = Self::parse_edge_triples(cols[8]);
+                        let vector_delta = Self::parse_vec_delta(cols[9]);
+                        pending_deltas.entry(fid).or_default().push(FileDelta {
+                            revision,
+                            ts_ms: d_ts,
+                            sha256: d_sha,
+                            added_clauses,
+                            removed_clauses,
+                            added_edges,
+                            removed_edges,
+                            vector_delta,
+                        });
                     }
                 }
                 _ => {}
             }
         }
         for (fid, rev, sha, surp, eff, fpath) in pending_files {
-            let raw_clauses = pending_clauses.remove(&fid).unwrap_or_default();
-            let dummy_actor = self.codec.intern_actor("__hydrate__");
-            let mut enc_all = Vec::with_capacity(raw_clauses.len());
-            for cl in &raw_clauses {
-                let (mut parsed, _, _) = self.encode_clauses(cl, Some((dummy_actor, ts, false, false)));
-                enc_all.append(&mut parsed);
+            let mut clause_seqs = pending_seq_clauses.remove(&fid).unwrap_or_default();
+            let mut enc_all = Vec::new();
+            if !clause_seqs.is_empty() {
+                for seq in &clause_seqs {
+                    enc_all.push(self.hydrate_clause_from_ids(seq));
+                }
+            } else {
+                let raw_clauses = pending_raw_clauses.remove(&fid).unwrap_or_default();
+                let dummy_actor = self.codec.intern_actor("__hydrate__");
+                for cl in &raw_clauses {
+                    let (mut parsed, _, _) = self.encode_clauses(cl, Some((dummy_actor, ts, false, false)));
+                    for ec in &parsed {
+                        clause_seqs.push(ec.token_ids.clone());
+                    }
+                    enc_all.append(&mut parsed);
+                }
             }
             let blob = self.vectorize_clauses(&enc_all);
             let edges_w = Self::collect_edge_map(&enc_all);
             self.index.index_entity(fid, &blob.sparse);
             self.codec.id_to_surface.entry(fid).or_insert_with(|| fpath.clone());
             self.path_to_file_id.insert(fpath.clone(), fid);
-            let deltas = (0..rev)
-                .map(|r| FileDelta {
-                    revision: r + 1,
-                    ts_ms: ts,
-                    sha256: sha.clone(),
-                    added_clauses: Vec::new(),
-                    removed_clauses: Vec::new(),
-                    added_edges: Vec::new(),
-                    removed_edges: Vec::new(),
-                    vector_delta: BTreeMap::new(),
-                })
-                .collect();
+            let deltas = pending_deltas.remove(&fid).unwrap_or_else(|| {
+                (0..rev)
+                    .map(|r| FileDelta {
+                        revision: r + 1,
+                        ts_ms: ts,
+                        sha256: sha.clone(),
+                        added_clauses: Vec::new(),
+                        removed_clauses: Vec::new(),
+                        added_edges: Vec::new(),
+                        removed_edges: Vec::new(),
+                        vector_delta: BTreeMap::new(),
+                    })
+                    .collect()
+            });
             self.files.insert(
                 fid,
                 FileKnowledge {
@@ -930,7 +1186,7 @@ impl EuglenaBrain {
                     path: fpath,
                     interpreter: FileInterpreter::KnownRagText { format: "md".into() },
                     latest_sha256: sha,
-                    latest_clauses: raw_clauses,
+                    clause_seqs,
                     encoded_clauses: enc_all,
                     blob,
                     edges_weight: edges_w,
@@ -1037,9 +1293,11 @@ impl EuglenaBrain {
                 let is_q = self.actors.get(&actor_id).map(|p| p.quarantined).unwrap_or(false);
                 let (q_clauses, total_terms, noise_terms) =
                     self.encode_clauses(&question, Some((actor_id, ts_ms, !is_q, true)));
+                let q_token_ids: Vec<ConceptId> =
+                    q_clauses.iter().flat_map(|c| c.token_ids.iter().copied()).collect();
                 let q_blob = self.vectorize_clauses(&q_clauses);
                 let noise_ratio = if total_terms > 0 { noise_terms as f32 / total_terms as f32 } else { 0.0 };
-                let imp_pad = SurfaceCodec::encode_affect_impulse(&question, noise_ratio);
+                let imp_pad = self.manifold.compute_affect_impulse(&q_token_ids, noise_ratio);
 
                 let prof = self.actors.entry(actor_id).or_insert_with(|| ActorProfile {
                     actor_id,
@@ -1111,7 +1369,7 @@ impl EuglenaBrain {
         let (parsed, total_terms, noise_terms) = self.encode_clauses(content, None);
         let new_blob = self.vectorize_clauses(&parsed);
         let new_edges = Self::collect_edge_map(&parsed);
-        let new_clauses: Vec<String> = parsed.iter().map(|c| c.raw.clone()).collect();
+        let new_seqs: Vec<Vec<ConceptId>> = parsed.iter().map(|c| c.token_ids.clone()).collect();
         let ts_ms = now_ms();
 
         // Mathematical predictive error & sensory drive update
@@ -1137,10 +1395,10 @@ impl EuglenaBrain {
 
         if let Some(prev) = self.files.get_mut(&file_id) {
             let rev = (prev.deltas.len() as u32) + 1;
-            let old_set: BTreeSet<&str> = prev.latest_clauses.iter().map(String::as_str).collect();
-            let new_set: BTreeSet<&str> = new_clauses.iter().map(String::as_str).collect();
-            let added_clauses: Vec<String> = new_set.difference(&old_set).map(|s| (*s).to_string()).collect();
-            let removed_clauses: Vec<String> = old_set.difference(&new_set).map(|s| (*s).to_string()).collect();
+            let old_set: BTreeSet<&[ConceptId]> = prev.clause_seqs.iter().map(Vec::as_slice).collect();
+            let new_set: BTreeSet<&[ConceptId]> = new_seqs.iter().map(Vec::as_slice).collect();
+            let added_clauses: Vec<Vec<ConceptId>> = new_set.difference(&old_set).map(|s| (*s).to_vec()).collect();
+            let removed_clauses: Vec<Vec<ConceptId>> = old_set.difference(&new_set).map(|s| (*s).to_vec()).collect();
 
             let old_edges: BTreeSet<_> = prev.edges_weight.keys().copied().collect();
             let new_ekeys: BTreeSet<_> = new_edges.keys().copied().collect();
@@ -1163,7 +1421,7 @@ impl EuglenaBrain {
                 vector_delta,
             });
             prev.latest_sha256 = sha;
-            prev.latest_clauses = new_clauses;
+            prev.clause_seqs = new_seqs;
             prev.encoded_clauses = parsed;
             prev.blob = new_blob;
             prev.edges_weight = new_edges;
@@ -1188,7 +1446,7 @@ impl EuglenaBrain {
             revision: 1,
             ts_ms,
             sha256: sha.clone(),
-            added_clauses: new_clauses.clone(),
+            added_clauses: new_seqs.clone(),
             removed_clauses: Vec::new(),
             added_edges: new_edges.keys().copied().collect(),
             removed_edges: Vec::new(),
@@ -1202,7 +1460,7 @@ impl EuglenaBrain {
                 path: key.to_string(),
                 interpreter: interp,
                 latest_sha256: sha,
-                latest_clauses: new_clauses,
+                clause_seqs: new_seqs,
                 encoded_clauses: parsed,
                 blob: new_blob,
                 edges_weight: new_edges,
@@ -1270,6 +1528,8 @@ impl EuglenaBrain {
                     vec: Vec64::from_seed(cid, 1.0),
                     frequency: 1,
                     last_ts_ms: ts,
+                    attrs: BTreeMap::new(),
+                    valence_prior: 0.0,
                 });
                 self.tentative_concepts.insert(cid);
                 format!("#{cid}")
@@ -1469,6 +1729,8 @@ impl EuglenaBrain {
 
         let (q_clauses, total_terms, noise_terms) =
             self.encode_clauses(question, Some((speaker_norm, ts_ms, !is_quarantined, true)));
+        let q_token_ids: Vec<ConceptId> =
+            q_clauses.iter().flat_map(|c| c.token_ids.iter().copied()).collect();
         let q_blob = self.vectorize_clauses(&q_clauses);
         let q_edges = Self::collect_edge_map(&q_clauses);
         let noise_ratio = if total_terms > 0 { noise_terms as f32 / total_terms as f32 } else { 0.0 };
@@ -1477,10 +1739,9 @@ impl EuglenaBrain {
         } else {
             1.0
         };
-        let impulse = SurfaceCodec::encode_affect_impulse(question, noise_ratio);
+        let impulse = self.manifold.compute_affect_impulse(&q_token_ids, noise_ratio);
 
-        let q_lower = question.to_ascii_lowercase();
-        let asking_diff = q_lower.contains("changed") || q_lower.contains("diff");
+        let asking_diff = self.codec.delta_intent_score(&q_token_ids) >= 0.45;
 
         // Gate prior_memory strictly by actor trust (never quarantined) and promotion/corroboration status
         let mut best_prior: Option<(f32, f32, bool, usize)> = None;
@@ -1539,6 +1800,16 @@ impl EuglenaBrain {
             if let Some(&(score, best_file)) = ranked.first() {
                 if asking_diff {
                     if let Some(last) = best_file.deltas.last() {
+                        let added_dec: Vec<String> = last
+                            .added_clauses
+                            .iter()
+                            .map(|seq| self.codec.decode_clause(seq))
+                            .collect();
+                        let removed_dec: Vec<String> = last
+                            .removed_clauses
+                            .iter()
+                            .map(|seq| self.codec.decode_clause(seq))
+                            .collect();
                         (
                             format!(
                                 "file={} rev={} (+{} clauses, -{} clauses, delta_concepts={}) added={:?} removed={:?}",
@@ -1547,8 +1818,8 @@ impl EuglenaBrain {
                                 last.added_clauses.len(),
                                 last.removed_clauses.len(),
                                 last.vector_delta.len(),
-                                last.added_clauses,
-                                last.removed_clauses
+                                added_dec,
+                                removed_dec
                             ),
                             score,
                         )
@@ -1556,18 +1827,21 @@ impl EuglenaBrain {
                         ("No delta history recorded.".to_string(), score)
                     }
                 } else {
-                    let mut best_clause = best_file.latest_clauses.first().cloned().unwrap_or_default();
+                    let mut best_seq = best_file.clause_seqs.first();
                     let mut best_clause_score = -1.0f32;
                     for (idx, enc) in best_file.encoded_clauses.iter().enumerate() {
                         let b = self.vectorize_clauses(std::slice::from_ref(enc));
                         let s = q_blob.cosine(&b);
                         if s > best_clause_score {
                             best_clause_score = s;
-                            if let Some(raw) = best_file.latest_clauses.get(idx) {
-                                best_clause = raw.clone();
+                            if let Some(seq) = best_file.clause_seqs.get(idx) {
+                                best_seq = Some(seq);
                             }
                         }
                     }
+                    let best_clause = best_seq
+                        .map(|seq| self.codec.decode_clause(seq))
+                        .unwrap_or_default();
                     let mut rel_notes = Vec::new();
                     for &(s, r, o) in best_file.edges_weight.keys() {
                         if q_blob.sparse.contains_key(&s)
@@ -1947,6 +2221,15 @@ impl EuglenaBrain {
                 e.weight
             ));
         }
+        for (&id, c) in &self.manifold.concepts {
+            for (&rel_id, val_ids) in &c.attrs {
+                let vals: Vec<String> = val_ids.iter().map(|v| v.to_string()).collect();
+                dict_out.push_str(&format!(
+                    "NODE_ATTR\t{id}\t{rel_id}\t{}\n",
+                    vals.join(",")
+                ));
+            }
+        }
         for fk in self.files.values() {
             dict_out.push_str(&format!(
                 "FILE_META\t{}\t{}\t{}\t{:.3}\t{:.3}\t{}\n",
@@ -1957,11 +2240,26 @@ impl EuglenaBrain {
                 fk.efficiency,
                 sanitize_tsv_field(&fk.path)
             ));
-            for cl in &fk.latest_clauses {
+            for seq in &fk.clause_seqs {
+                let seq_s: Vec<String> = seq.iter().map(|id| id.to_string()).collect();
                 dict_out.push_str(&format!(
-                    "FILE_CLAUSE\t{}\t{}\n",
+                    "FILE_CLAUSE_SEQ\t{}\t{}\n",
                     fk.file_id,
-                    sanitize_tsv_field(cl)
+                    seq_s.join(",")
+                ));
+            }
+            for d in &fk.deltas {
+                dict_out.push_str(&format!(
+                    "FILE_DELTA\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    fk.file_id,
+                    d.revision,
+                    d.ts_ms,
+                    sanitize_tsv_field(&d.sha256),
+                    Self::serialize_clause_seqs(&d.added_clauses),
+                    Self::serialize_clause_seqs(&d.removed_clauses),
+                    Self::serialize_edge_triples(&d.added_edges),
+                    Self::serialize_edge_triples(&d.removed_edges),
+                    Self::serialize_vec_delta(&d.vector_delta)
                 ));
             }
         }
@@ -2487,11 +2785,11 @@ mod tests {
         let o: ConceptId = 303;
         manifold.concepts.insert(
             s,
-            NumericConcept { id: s, pos: PosSimplex::one_hot(0), grounding: 1.0, vec: Vec64::from_seed(s, 1.0), frequency: 1, last_ts_ms: 1000 },
+            NumericConcept { id: s, pos: PosSimplex::one_hot(0), grounding: 1.0, vec: Vec64::from_seed(s, 1.0), frequency: 1, last_ts_ms: 1000, attrs: BTreeMap::new(), valence_prior: 0.0 },
         );
         manifold.concepts.insert(
             o,
-            NumericConcept { id: o, pos: PosSimplex::one_hot(0), grounding: 1.0, vec: Vec64::from_seed(o, 1.0), frequency: 1, last_ts_ms: 1000 },
+            NumericConcept { id: o, pos: PosSimplex::one_hot(0), grounding: 1.0, vec: Vec64::from_seed(o, 1.0), frequency: 1, last_ts_ms: 1000, attrs: BTreeMap::new(), valence_prior: 0.0 },
         );
         manifold.insert_edge(s, r, o, 0.9, 0.5, 1_000);
         let pl = manifold.transe_plausibility(s, r, o);
@@ -2762,6 +3060,74 @@ mod tests {
         assert!(gdir.join("graph.dot").exists());
         let json_txt = fs::read_to_string(gdir.join("graph.json")).unwrap();
         assert!(json_txt.contains("\"format\": \"euglena_graph_v1\"") && json_txt.contains("stimuli.md"));
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn pure_math_topology_affect_multivalue_attrs_and_persistent_deltas() {
+        let ws = PathBuf::from("/tmp/euglena_math_attrs_deltas");
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("sensors/inbox")).unwrap();
+
+        let doc = ws.join("sensors/inbox/family.md");
+        fs::write(&doc, "Elena rel=\"aunt, sister\" connects family.\nFire causes heat.\n").unwrap();
+
+        let mut b1 = EuglenaBrain::with_workspace(&ws);
+        // Seed outsideworld concepts/relations cleanly
+        b1.register_concept_numeric("aunt", PartOfSpeech::Noun, GROUND_CANONICAL, 10);
+        b1.register_concept_numeric("sister", PartOfSpeech::Noun, GROUND_CANONICAL, 10);
+        assert!(matches!(b1.ingest_file(&doc).unwrap(), IngestOutcome::Added { revision: 1, .. }));
+
+        // Multi-value node attributes stored on NumericConcept::attrs
+        let elena_id = canonical_concept_id("elena", PartOfSpeech::Noun);
+        let rel_id = canonical_concept_id("rel", PartOfSpeech::Relation);
+        let aunt_id = canonical_concept_id("aunt", PartOfSpeech::Noun);
+        let sister_id = canonical_concept_id("sister", PartOfSpeech::Noun);
+        let elena = &b1.manifold.concepts[&elena_id];
+        assert!(elena.attrs.get(&rel_id).map(|s| s.contains(&aunt_id) && s.contains(&sister_id)).unwrap_or(false));
+        // Vector folded attribute semantics so elena shifted away from isolated unattributed seed
+        assert!(elena.vec.cosine(&Vec64::from_seed(elena_id, 1.0)) < 0.999);
+
+        // Vector-based relation topology classification (no string switch)
+        let is_a_id = canonical_concept_id("is a", PartOfSpeech::Relation);
+        let causes_id = canonical_concept_id("causes", PartOfSpeech::Relation);
+        let derived_id = canonical_concept_id("derived_from", PartOfSpeech::Relation);
+        assert_eq!(b1.manifold.classify_relation(is_a_id), RelTopology::Taxonomic);
+        assert_eq!(b1.manifold.classify_relation(causes_id), RelTopology::Causal);
+        assert_eq!(b1.manifold.classify_relation(derived_id), RelTopology::Morphological);
+
+        // Numeric valence_prior affect computation
+        let (pos_c, _, _) = b1.encode_clauses("Harmony thanks learn trust.", None);
+        let (neg_c, _, _) = b1.encode_clauses("Error pain broken danger.", None);
+        let pos_ids: Vec<ConceptId> = pos_c.iter().flat_map(|c| c.token_ids.iter().copied()).collect();
+        let neg_ids: Vec<ConceptId> = neg_c.iter().flat_map(|c| c.token_ids.iter().copied()).collect();
+        assert!(b1.manifold.compute_affect_impulse(&pos_ids, 0.0).valence > 0.25);
+        assert!(b1.manifold.compute_affect_impulse(&neg_ids, 0.0).valence < -0.25);
+
+        // Update file to produce real rev-2 FileDelta stored strictly in numeric ConceptId sequences
+        fs::write(&doc, "Elena rel=\"aunt, sister\" connects family.\nWater extinguishes fire.\n").unwrap();
+        let out2 = b1.ingest_file(&doc).unwrap();
+        assert!(matches!(out2, IngestOutcome::DeltaStored { revision: 2, added_clauses: 1, removed_clauses: 1, .. }));
+        b1.save_all_state(&ws).unwrap();
+
+        // Check persistent files: NODE_ATTR, FILE_CLAUSE_SEQ, FILE_DELTA, attributes.tsv, deltas.tsv, graph.json
+        let snap = fs::read_to_string(ws.join("innerworld/dictionary_state.tsv")).unwrap();
+        assert!(snap.contains("NODE_ATTR\t") && snap.contains("FILE_CLAUSE_SEQ\t") && snap.contains("FILE_DELTA\t"));
+        let gdir = ws.join("innerworld/graphs");
+        let attrs_tsv = fs::read_to_string(gdir.join("attributes.tsv")).unwrap();
+        let deltas_tsv = fs::read_to_string(gdir.join("deltas.tsv")).unwrap();
+        let gjson = fs::read_to_string(gdir.join("graph.json")).unwrap();
+        assert!(attrs_tsv.contains("elena") && attrs_tsv.contains("aunt") && attrs_tsv.contains("sister"));
+        assert!(deltas_tsv.contains("water extinguishes fire") && deltas_tsv.contains("fire causes heat"));
+        assert!(gjson.contains("\"attrs\":{") && gjson.contains("\"deltas\":["));
+
+        // Cold restart hydrates NODE_ATTR + FILE_DELTA + numeric clauses and answers diff queries via numeric intent
+        let mut b2 = EuglenaBrain::with_workspace(&ws);
+        let elena2 = &b2.manifold.concepts[&elena_id];
+        assert!(elena2.attrs.get(&rel_id).map(|s| s.contains(&aunt_id) && s.contains(&sister_id)).unwrap_or(false));
+        let diff_ans = b2.ask_as("user", "What changed diff?", None);
+        assert!(diff_ans.contains("rev=2") && diff_ans.contains("water extinguishes fire"), "got: {diff_ans}");
 
         let _ = fs::remove_dir_all(&ws);
     }

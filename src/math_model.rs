@@ -291,13 +291,46 @@ impl TemperamentAndMorals {
     }
 }
 
-/// Mathematical representation of an abstract concept node in $\mathbb{R}^{64}$.
+/// Four structural relation topologies evaluated in concept/operator vector space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum RelTopology {
+    Taxonomic = 0,
+    Causal = 1,
+    Morphological = 2,
+    Associative = 3,
+}
+
+impl RelTopology {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Taxonomic => "taxonomic",
+            Self::Causal => "causal",
+            Self::Morphological => "morphological",
+            Self::Associative => "associative",
+        }
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        match i {
+            0 => Self::Taxonomic,
+            1 => Self::Causal,
+            2 => Self::Morphological,
+            _ => Self::Associative,
+        }
+    }
+}
+
+/// Mathematical representation of an abstract concept node in $\mathbb{R}^{64}$ with attached
+/// multi-value ontological attributes and scalar affect prior.
 #[derive(Debug, Clone)]
 pub struct NumericConcept {
     pub id: ConceptId,
     pub pos: PosSimplex,
     pub grounding: f32, // in [0.0, 1.0]: 1.0 Canonical, 0.85 Composed, 0.55 Inferred, 0.05 Noise
     pub vec: Vec64,
+    pub attrs: BTreeMap<RelationId, BTreeSet<ConceptId>>,
+    pub valence_prior: f32,
     pub frequency: u32,
     pub last_ts_ms: u128,
 }
@@ -384,15 +417,115 @@ impl HybridStateVector {
     }
 }
 
-/// Pure mathematical graph manifold storing numeric relation triples `(s, r, o)` and TransE operators $\mathbf{m}_r$.
-#[derive(Debug, Clone, Default)]
+/// Pure mathematical graph manifold storing numeric relation triples `(s, r, o)`, multi-value node attributes,
+/// TransE operators $\mathbf{m}_r$, and orthogonal relation-topology centroids $\mathbf{B}_0..\mathbf{B}_3$.
+#[derive(Debug, Clone)]
 pub struct KnowledgeManifold {
     pub concepts: BTreeMap<ConceptId, NumericConcept>,
     pub rel_operators: BTreeMap<RelationId, Vec64>,
+    pub rel_classes: BTreeMap<RelationId, RelTopology>,
+    pub topology_centroids: [Vec64; 4],
     pub edges: BTreeMap<(ConceptId, RelationId, ConceptId), EdgeEntry>,
 }
 
+impl Default for KnowledgeManifold {
+    fn default() -> Self {
+        Self {
+            concepts: BTreeMap::new(),
+            rel_operators: BTreeMap::new(),
+            rel_classes: BTreeMap::new(),
+            topology_centroids: [
+                Vec64::from_seed(0x1001_0001, 1.0),
+                Vec64::from_seed(0x1002_0002, 1.0),
+                Vec64::from_seed(0x1003_0003, 1.0),
+                Vec64::from_seed(0x1004_0004, 1.0),
+            ],
+            edges: BTreeMap::new(),
+        }
+    }
+}
+
 impl KnowledgeManifold {
+    /// Attach a multi-value numerical attribute `(key_id, val_id)` to concept `cid` and fold it into `concept.vec`.
+    pub fn add_concept_attr(&mut self, cid: ConceptId, attr_key: RelationId, attr_val: ConceptId) {
+        let key_vec = self
+            .concepts
+            .get(&attr_key)
+            .map(|c| c.vec)
+            .unwrap_or_else(|| Vec64::from_seed(attr_key, 1.0));
+        let val_vec = self
+            .concepts
+            .get(&attr_val)
+            .map(|c| c.vec)
+            .unwrap_or_else(|| Vec64::from_seed(attr_val, 1.0));
+        let bound = key_vec.hadamard(&val_vec);
+        if let Some(c) = self.concepts.get_mut(&cid) {
+            let inserted = c.attrs.entry(attr_key).or_default().insert(attr_val);
+            if inserted {
+                c.vec.add_scaled(&bound, 0.25);
+                c.vec.add_scaled(&val_vec, 0.15);
+                c.vec.normalize();
+            }
+        }
+    }
+
+    pub fn bind_relation_topology(&mut self, rel: RelationId, topo: RelTopology) {
+        self.rel_classes.insert(rel, topo);
+        let centroid = self.topology_centroids[topo as usize];
+        let mut op = self
+            .rel_operators
+            .get(&rel)
+            .copied()
+            .unwrap_or_else(|| Vec64::from_seed(rel, 1.0));
+        op.add_scaled(&centroid, 0.65);
+        op.normalize();
+        self.rel_operators.insert(rel, op);
+    }
+
+    /// Classify any relation purely in vector/operator space (`rel_classes` or max cosine with topology centroids).
+    pub fn classify_relation(&self, rel: RelationId) -> RelTopology {
+        if let Some(&t) = self.rel_classes.get(&rel) {
+            return t;
+        }
+        let op = self
+            .rel_operators
+            .get(&rel)
+            .copied()
+            .unwrap_or_else(|| Vec64::from_seed(rel, 1.0));
+        let mut best_idx = 3usize;
+        let mut best_sim = f32::NEG_INFINITY;
+        for (idx, centroid) in self.topology_centroids.iter().enumerate() {
+            let sim = op.cosine(centroid);
+            if sim > best_sim {
+                best_sim = sim;
+                best_idx = idx;
+            }
+        }
+        RelTopology::from_index(best_idx)
+    }
+
+    /// Compute PAD affect impulse purely from numeric `concept.valence_prior` + unresolved noise ratio.
+    pub fn compute_affect_impulse(&self, token_ids: &[ConceptId], noise_ratio: f32) -> AffectPAD {
+        let mut val_sum = 0.0f32;
+        let mut hits = 0usize;
+        for &cid in token_ids {
+            if let Some(c) = self.concepts.get(&cid) {
+                if c.valence_prior.abs() > 1e-4 {
+                    val_sum += c.valence_prior;
+                    hits += 1;
+                }
+            }
+        }
+        let base_v = if hits > 0 { (val_sum / (hits as f32).sqrt()).clamp(-1.0, 1.0) } else { 0.0 };
+        let v = (base_v - 0.80 * noise_ratio.clamp(0.0, 1.0)).clamp(-1.0, 1.0);
+        let a = (0.25 + 0.15 * (hits as f32).min(3.0) * base_v.abs() + 0.50 * noise_ratio.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let d = (0.20 + 0.25 * base_v - 0.50 * noise_ratio).clamp(-1.0, 1.0);
+        AffectPAD {
+            valence: v,
+            arousal: a,
+            dominance: d,
+        }
+    }
     pub fn insert_edge(
         &mut self,
         src: ConceptId,
