@@ -717,6 +717,48 @@ impl StateRenderBuffers {
 // Closed-Loop Brain
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone)]
+pub struct ExpertSummary {
+    pub file_id: u64,
+    pub top_concepts: Vec<(ConceptId, f32)>,
+    pub rel_signature: BTreeSet<RelationId>,
+    pub topologies: BTreeSet<crate::math_core::RelTopology>,
+    pub surprise: f32,
+    pub efficiency: f32,
+    pub max_share: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct InterExpertBridge {
+    pub src_file: u64,
+    pub dst_file: u64,
+    pub shared_concept: ConceptId,
+    pub idf: f32,
+    pub weight: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExpertConflict {
+    pub src: ConceptId,
+    pub rel: RelationId,
+    pub file_a: u64,
+    pub dst_a: ConceptId,
+    pub file_b: u64,
+    pub dst_b: ConceptId,
+}
+
+/// Hierarchical L0/L1/L2 router + IDF/Reduce tables compiled on fade-to-sleep (`state_epoch`-guarded).
+#[derive(Debug, Clone, Default)]
+pub struct SleepRouterIndex {
+    pub epoch: u64,
+    pub idf: BTreeMap<ConceptId, f32>,
+    pub l0_topology_docs: BTreeMap<crate::math_core::RelTopology, Vec<u64>>,
+    pub clusters: BTreeMap<ConceptId, Vec<u64>>,
+    pub expert_meta: BTreeMap<u64, ExpertSummary>,
+    pub bridges: Vec<InterExpertBridge>,
+    pub conflicts: Vec<ExpertConflict>,
+}
+
 pub struct EuglenaBrain {
     pub codec: SurfaceCodec,
     pub adn: AdnRules,
@@ -746,6 +788,7 @@ pub struct EuglenaBrain {
     pub state_ring: RoundRobinRing<8>,
     pub vector_delta_ring: RoundRobinRing<DIMS>,
     pub audit_scalar_ring: RoundRobinRing<4>,
+    pub sleep_router: SleepRouterIndex,
     pub dirty_for_analysis: bool,
     pub state_epoch: u64,
     pub write_gate: Arc<Mutex<u64>>,
@@ -792,6 +835,7 @@ impl EuglenaBrain {
             state_ring: RoundRobinRing::new(64),
             vector_delta_ring: RoundRobinRing::new(64),
             audit_scalar_ring: RoundRobinRing::new(64),
+            sleep_router: SleepRouterIndex::default(),
             dirty_for_analysis: false,
             state_epoch: 1,
             write_gate: Arc::new(Mutex::new(0)),
@@ -2026,7 +2070,109 @@ impl EuglenaBrain {
         self.probe_workspace_tools_with_efference(term, 0.0, 0.0, 0.0).map(|(_, _, s)| s).unwrap_or_default()
     }
 
-    /// Execute pure numeric query -> arbitration -> map-reduce index -> coarse-to-fine chain.
+    /// Compile L0/L1/L2 `SleepRouterIndex`, Map-Reduce IDF tables, and inter-expert bridges/conflicts
+    /// (called lazily, on `Resting` fade-to-sleep, during `run_self_analysis_cycle`, or after binary boot).
+    pub fn rebuild_sleep_router(&mut self) {
+        let mut r = SleepRouterIndex {
+            epoch: self.state_epoch,
+            ..Default::default()
+        };
+        let n_docs = self.files.len() as f32;
+        if self.files.is_empty() {
+            self.sleep_router = r;
+            return;
+        }
+        let max_share = if self.files.len() > 1 { 0.80 } else { 1.0 };
+
+        for (&fid, fk) in &self.files {
+            let mut weighted: Vec<(ConceptId, f32)> = Vec::new();
+            for (&cid, &w) in &fk.blob.sparse {
+                let idf = r.idf.entry(cid).or_insert_with(|| {
+                    let df = self.index.doc_freq(cid) as f32;
+                    (1.0 + ((n_docs - df + 0.5) / (df + 0.5)).max(0.01)).ln().clamp(0.25, 4.0)
+                });
+                weighted.push((cid, w * (*idf)));
+            }
+            weighted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+            // L1 clusters keyed by high-IDF hub concepts (anti-monopoly clamp skips ultra-common priors)
+            for &(hub_cid, score) in weighted.iter().take(4) {
+                if r.idf.get(&hub_cid).copied().unwrap_or(0.0) >= 0.35 && score > 0.01 {
+                    r.clusters.entry(hub_cid).or_default().push(fid);
+                }
+            }
+
+            let mut rel_sig = BTreeSet::new();
+            let mut topos = BTreeSet::new();
+            for &(_, rel, _) in fk.edges_weight.keys() {
+                rel_sig.insert(rel);
+                let topo = self.manifold.classify_relation(rel);
+                topos.insert(topo);
+                let list = r.l0_topology_docs.entry(topo).or_default();
+                if !list.contains(&fid) {
+                    list.push(fid);
+                }
+            }
+            r.expert_meta.insert(fid, ExpertSummary {
+                file_id: fid,
+                top_concepts: weighted.into_iter().take(8).collect(),
+                rel_signature: rel_sig,
+                topologies: topos,
+                surprise: fk.surprise,
+                efficiency: fk.efficiency,
+                max_share,
+            });
+        }
+
+        // Cross-expert bridge & conflict tracking on non-trivial shared concepts (`idf >= 0.65`)
+        let fkeys: Vec<u64> = self.files.keys().copied().collect();
+        for i in 0..fkeys.len() {
+            for j in (i + 1)..fkeys.len() {
+                let fa = &self.files[&fkeys[i]];
+                let fb = &self.files[&fkeys[j]];
+                let mut best_bridge: Option<InterExpertBridge> = None;
+                for (&cid, &wa) in &fa.blob.sparse {
+                    if let Some(&wb) = fb.blob.sparse.get(&cid) {
+                        let idf = r.idf.get(&cid).copied().unwrap_or(0.25);
+                        if idf >= 0.65 {
+                            let w = wa * wb * idf;
+                            if best_bridge.as_ref().map(|b| w > b.weight).unwrap_or(true) {
+                                best_bridge = Some(InterExpertBridge {
+                                    src_file: fkeys[i],
+                                    dst_file: fkeys[j],
+                                    shared_concept: cid,
+                                    idf,
+                                    weight: w,
+                                });
+                            }
+                        }
+                    }
+                }
+                if let Some(b) = best_bridge {
+                    if r.bridges.len() < 64 {
+                        r.bridges.push(b);
+                    }
+                }
+                for &(sa, ra, da) in fa.edges_weight.keys() {
+                    for &(sb, rb, db) in fb.edges_weight.keys() {
+                        if sa == sb && ra == rb && da != db && r.conflicts.len() < 64 {
+                            r.conflicts.push(ExpertConflict {
+                                src: sa,
+                                rel: ra,
+                                file_a: fkeys[i],
+                                dst_a: da,
+                                file_b: fkeys[j],
+                                dst_b: db,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        self.sleep_router = r;
+    }
+
+    /// Execute pure numeric query -> arbitration -> L0/L1/L2 Map-Reduce soft experts -> coarse-to-fine chain.
     pub fn evaluate_query_chain(
         &mut self,
         q_token_ids: &[ConceptId],
@@ -2044,6 +2190,7 @@ impl EuglenaBrain {
             return ReasoningChain {
                 mode,
                 target_file: None,
+                expert_weights: Vec::new(),
                 retrieval_score: 0.0,
                 confidence: 0.0,
                 stop_reason: StopReason::EmptyFrontier,
@@ -2052,16 +2199,43 @@ impl EuglenaBrain {
             };
         }
 
-        let mut candidate_ids: Vec<u64> = self
-            .index
-            .map_reduce_candidates(&q_blob.sparse, budget.max_candidates)
-            .into_iter()
-            .map(|(fid, _)| fid)
-            .collect();
-        if candidate_ids.is_empty() {
-            candidate_ids = self.files.keys().copied().take(budget.max_candidates).collect();
+        let router_valid = self.sleep_router.epoch == self.state_epoch && !self.sleep_router.expert_meta.is_empty();
+        let mut candidate_set: BTreeSet<u64> = BTreeSet::new();
+        let idf_opt = router_valid.then_some(&self.sleep_router.idf);
+
+        // L1 cluster fan-out if router compiled for current epoch
+        if router_valid {
+            for &cid in q_blob.sparse.keys() {
+                if let Some(fids) = self.sleep_router.clusters.get(&cid) {
+                    candidate_set.extend(fids.iter().copied());
+                }
+            }
+            if mode == DriveMode::PreserveEnergy {
+                // Under PreserveEnergy, collapse cleanly to L0/L1 candidates without wide L2 blend
+                for &(_, rel, _) in q_edges.keys() {
+                    let topo = self.manifold.classify_relation(rel);
+                    if let Some(fids) = self.sleep_router.l0_topology_docs.get(&topo) {
+                        candidate_set.extend(fids.iter().take(budget.max_candidates).copied());
+                    }
+                }
+            }
         }
+        // Map-Reduce IDF candidate fan-out
+        for (fid, _) in self.index.map_reduce_idf_candidates(&q_blob.sparse, idf_opt, budget.max_candidates) {
+            candidate_set.insert(fid);
+        }
+        if candidate_set.is_empty() {
+            candidate_set.extend(self.files.keys().copied().take(budget.max_candidates));
+        }
+
         let n_docs = self.files.len() as f32;
+        let get_idf = |cid: ConceptId| -> f32 {
+            if let Some(v) = idf_opt.and_then(|m| m.get(&cid).copied()) {
+                return v;
+            }
+            let df = self.index.doc_freq(cid) as f32;
+            (1.0 + ((n_docs - df + 0.5) / (df + 0.5)).max(0.01)).ln().clamp(0.25, 4.0)
+        };
         let idf_cos = |a: &HybridStateVector, b: &HybridStateVector| -> f32 {
             if n_docs <= 1.5 {
                 return a.cosine(b);
@@ -2070,30 +2244,36 @@ impl EuglenaBrain {
             let mut na = 0.0f32;
             let mut nb = 0.0f32;
             for (&cid, &wa) in &a.sparse {
-                let df = self.index.doc_freq(cid) as f32;
-                let idf = (1.0 + ((n_docs - df + 0.5) / (df + 0.5)).max(0.01)).ln().max(0.25);
-                let wai = wa * idf;
+                let wai = wa * get_idf(cid);
                 na += wai * wai;
                 if let Some(&wb) = b.sparse.get(&cid) {
-                    dot += wai * (wb * idf);
+                    dot += wai * (wb * get_idf(cid));
                 }
             }
             for (&cid, &wb) in &b.sparse {
-                let df = self.index.doc_freq(cid) as f32;
-                let idf = (1.0 + ((n_docs - df + 0.5) / (df + 0.5)).max(0.01)).ln().max(0.25);
-                let wbi = wb * idf;
+                let wbi = wb * get_idf(cid);
                 nb += wbi * wbi;
             }
             let sparse_idf = if na > 1e-8 && nb > 1e-8 { dot / (na.sqrt() * nb.sqrt()) } else { 0.0 };
             let dense_cos = a.dense.cosine(&b.dense).max(0.0);
             (0.80 * sparse_idf + 0.20 * dense_cos).clamp(0.0, 1.0)
         };
-        let mut ranked: Vec<(f32, u64)> = candidate_ids
+
+        let mut ranked: Vec<(f32, u64)> = candidate_set
             .iter()
             .filter_map(|&fid| self.files.get(&fid).map(|fk| {
                 let v = idf_cos(q_blob, &fk.blob);
                 let g = KnowledgeManifold::edge_jaccard(q_edges, &fk.edges_weight);
-                ((0.78 * v + 0.22 * g) * noise_hygiene, fid)
+                // L1 high-IDF hub bonus helps narrow expert focus
+                let hub_bonus = if router_valid {
+                    self.sleep_router.expert_meta.get(&fid).map(|meta| {
+                        let overlap: f32 = meta.top_concepts.iter().filter(|(cid, _)| q_blob.sparse.contains_key(cid)).map(|(_, w)| *w).sum();
+                        (overlap * 0.04).min(0.12)
+                    }).unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                ((0.76 * v + 0.22 * g + hub_bonus) * noise_hygiene, fid)
             }))
             .collect();
         ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -2102,6 +2282,7 @@ impl EuglenaBrain {
             return ReasoningChain {
                 mode,
                 target_file: None,
+                expert_weights: Vec::new(),
                 retrieval_score: 0.0,
                 confidence: 0.0,
                 stop_reason: StopReason::EmptyFrontier,
@@ -2110,14 +2291,42 @@ impl EuglenaBrain {
             };
         };
 
+        // Soft L2 document-expert softmax blend (collapses to k=1 under PreserveEnergy)
+        let k_experts = if mode == DriveMode::PreserveEnergy { 1 } else { ranked.len().min(3) };
+        let mut expert_weights: Vec<(u64, f32)> = Vec::with_capacity(k_experts);
+        let mut w_sum = 0.0f32;
+        for &(s, efid) in ranked.iter().take(k_experts) {
+            if s > 0.02 || expert_weights.is_empty() {
+                let w = ((s - score) * 4.0).exp();
+                expert_weights.push((efid, w));
+                w_sum += w;
+            }
+        }
+        if w_sum > 1e-8 {
+            let cap = if expert_weights.len() > 1 { 0.80 } else { 1.0 };
+            for (_, w) in &mut expert_weights {
+                *w = (*w / w_sum).min(cap);
+            }
+            let renorm: f32 = expert_weights.iter().map(|(_, w)| *w).sum();
+            if renorm > 1e-8 {
+                for (_, w) in &mut expert_weights {
+                    *w /= renorm;
+                }
+            }
+        }
+
         let mut seeds: Vec<ConceptId> = q_token_ids
             .iter()
             .copied()
             .filter(|cid| self.manifold.concepts.contains_key(cid))
             .collect();
-        if seeds.is_empty() {
-            if let Some(fk) = self.files.get(&fid) {
-                seeds.extend(fk.blob.sparse.keys().copied().take(4));
+        for &(efid, _) in expert_weights.iter().take(2) {
+            if let Some(fk) = self.files.get(&efid) {
+                for &cid in fk.blob.sparse.keys().take(3) {
+                    if !seeds.contains(&cid) && seeds.len() < 8 {
+                        seeds.push(cid);
+                    }
+                }
             }
         }
         let budget_adj = SearchBudget { ..budget };
@@ -2134,6 +2343,7 @@ impl EuglenaBrain {
         ReasoningChain {
             mode,
             target_file: Some(fid),
+            expert_weights,
             retrieval_score: score,
             confidence,
             stop_reason,
@@ -2162,7 +2372,7 @@ impl EuglenaBrain {
                     format!("identity_mismatch: active speaker is `{speaker_label}`, utterance claims `{claimed_lbl}` — use `/speaker {claimed_lbl}` to switch")
                 };
                 if let Some(log_path) = interactions_log {
-                    let rec = InteractionRecord { ts_ms, actor_id: speaker_norm, question: question.to_string(), answer: note.clone(), concept_ids: Vec::new(), query_blob: HybridStateVector::default(), score: 0.0, confidence: 0.95 };
+                        let rec = InteractionRecord { ts_ms, actor_id: speaker_norm, question: question.to_string(), answer: note.clone(), concept_ids: Vec::new(), query_blob: HybridStateVector::default(), score: 0.0, confidence: 0.95 };
                     let _ = Self::append_interaction_tsv(log_path, &speaker_label, &rec);
                 }
                 return note;
@@ -2260,8 +2470,42 @@ impl EuglenaBrain {
                 }
                 let noise_note = if noise_ratio >= 0.30 { format!(" [noise_damped ratio={noise_ratio:.2}]") } else { String::new() };
                 let attr_seg = if attr_notes.is_empty() { String::new() } else { format!(" | attrs=[{}]", attr_notes.join(", ")) };
+                let expert_seg = if chain.expert_weights.len() > 1 {
+                    let parts: Vec<String> = chain
+                        .expert_weights
+                        .iter()
+                        .filter_map(|(efid, ew)| {
+                            self.files.get(efid).map(|fk| {
+                                let base = Path::new(&fk.path).file_name().and_then(|s| s.to_str()).unwrap_or(&fk.path);
+                                format!("{base}:{ew:.2}")
+                            })
+                        })
+                        .collect();
+                    format!(" | experts=[{}]", parts.join(","))
+                } else {
+                    String::new()
+                };
+                let conflict_seg = if !self.sleep_router.conflicts.is_empty() {
+                    let cparts: Vec<String> = self
+                        .sleep_router
+                        .conflicts
+                        .iter()
+                        .filter(|cf| q_blob.sparse.contains_key(&cf.src) || q_blob.sparse.contains_key(&cf.rel))
+                        .take(3)
+                        .map(|cf| {
+                            let s = self.codec.decode(cf.src).unwrap_or("?");
+                            let r = self.codec.decode(cf.rel).unwrap_or("rel");
+                            let da = self.codec.decode(cf.dst_a).unwrap_or("?");
+                            let db = self.codec.decode(cf.dst_b).unwrap_or("?");
+                            format!("{s}.{r}:({da} vs {db})")
+                        })
+                        .collect();
+                    if cparts.is_empty() { String::new() } else { format!(" | conflicts=[{}]", cparts.join("; ")) }
+                } else {
+                    String::new()
+                };
                 let mut out = format!(
-                    "best_file={} (score={:.3}, conf={:.2}, mode={}, stop={}){} | answer=\"{}\" | relations=[{}]{}",
+                    "best_file={} (score={:.3}, conf={:.2}, mode={}, stop={}){} | answer=\"{}\" | relations=[{}]{}{}{}",
                     best_file.path,
                     chain.retrieval_score,
                     chain.confidence,
@@ -2270,7 +2514,9 @@ impl EuglenaBrain {
                     noise_note,
                     best_clause,
                     rel_notes.into_iter().take(6).collect::<Vec<_>>().join("; "),
-                    attr_seg
+                    attr_seg,
+                    expert_seg,
+                    conflict_seg
                 );
                 if let Some((trust_sim, raw_sim, corr, idx)) = best_prior {
                     if trust_sim > chain.retrieval_score {
@@ -2418,6 +2664,7 @@ impl EuglenaBrain {
         self.regime = if self.intero.low_power() { RegimeCode::ThrottleGuard } else { RegimeCode::SleepOptimize };
         self.record_manifold_delta_ring(&before_h, pruned, dream_imp);
         self.enforce_retention_caps();
+        self.rebuild_sleep_router();
         self.record_thought(thought_code::REFLECTION_CYCLE, 0.90, 0, 0, self.observer.last_surprise, self.affect.valence);
         self.state_epoch += 1;
         self.dirty_for_analysis = false;
@@ -3359,6 +3606,9 @@ impl EuglenaBrain {
         if let Ok(b) = fs::read(rdir.join("vector_delta_ring.bin")) { if let Ok(r) = RoundRobinRing::from_bytes(b"RGVD", &b) { self.vector_delta_ring = r; } }
         if let Ok(b) = fs::read(rdir.join("audit_scalar_ring.bin")) { if let Ok(r) = RoundRobinRing::from_bytes(b"RGAU", &b) { self.audit_scalar_ring = r; } }
 
+        if !self.files.is_empty() {
+            self.rebuild_sleep_router();
+        }
         Ok(loaded)
     }
 

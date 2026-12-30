@@ -882,6 +882,7 @@ pub struct ReasoningHop {
 pub struct ReasoningChain {
     pub mode: DriveMode,
     pub target_file: Option<u64>,
+    pub expert_weights: Vec<(u64, f32)>,
     pub retrieval_score: f32,
     pub confidence: f32,
     pub stop_reason: StopReason,
@@ -1527,11 +1528,19 @@ impl InvertedConceptIndex {
         }
     }
 
-    /// Map-Reduce fan-out over matching concept posting lists (parallelized across worker threads on larger workloads).
-    pub fn map_reduce_candidates(&self, query: &BTreeMap<ConceptId, f32>, top_k: usize) -> Vec<(u64, f32)> {
+    /// Map-Reduce fan-out over matching concept posting lists with optional IDF weighting.
+    pub fn map_reduce_idf_candidates(
+        &self,
+        query: &BTreeMap<ConceptId, f32>,
+        idf_map: Option<&BTreeMap<ConceptId, f32>>,
+        top_k: usize,
+    ) -> Vec<(u64, f32)> {
         let hits: Vec<(f32, &BTreeMap<u64, f32>)> = query
             .iter()
-            .filter_map(|(&cid, &qw)| self.postings.get(&cid).map(|b| (qw, b)))
+            .filter_map(|(&cid, &qw)| {
+                let idf = idf_map.and_then(|m| m.get(&cid).copied()).unwrap_or(1.0);
+                self.postings.get(&cid).map(|b| (qw * idf * idf, b))
+            })
             .collect();
         if hits.is_empty() || top_k == 0 {
             return Vec::new();
@@ -1576,6 +1585,10 @@ impl InvertedConceptIndex {
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         ranked.truncate(top_k);
         ranked
+    }
+
+    pub fn map_reduce_candidates(&self, query: &BTreeMap<ConceptId, f32>, top_k: usize) -> Vec<(u64, f32)> {
+        self.map_reduce_idf_candidates(query, None, top_k)
     }
 
     pub fn candidates(&self, query: &BTreeMap<ConceptId, f32>, top_k: usize) -> Vec<(u64, f32)> {

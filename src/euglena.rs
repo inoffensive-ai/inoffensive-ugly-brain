@@ -278,6 +278,8 @@ pub fn watch_folder(dir: &Path, workspace_root: &Path) -> Result<(), String> {
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
         let events = watcher.wait_events(sleeper.current_ms.min(i32::MAX as u64) as i32);
         if events.is_empty() {
+            let prev_state = sleeper.state;
+            sleeper.on_idle_cycle(if let Ok(g) = brain.read() { g.intero } else { InteroceptiveState::default() });
             let (intero_now, regime_now, sleep_step) = if let Ok(mut guard) = brain.write() {
                 guard.intero.recover_sleep(sleeper.current_ms);
                 guard.regime = if guard.intero.low_power() {
@@ -285,12 +287,17 @@ pub fn watch_folder(dir: &Path, workspace_root: &Path) -> Result<(), String> {
                 } else {
                     RegimeCode::SleepOptimize
                 };
+                // Compile SleepRouterIndex + Map-Reduce tables once when fading Active -> Resting (or epoch changed)
+                if (prev_state == OrganismState::Active && sleeper.state == OrganismState::Resting)
+                    || (guard.dirty_for_analysis && guard.sleep_router.epoch != guard.state_epoch)
+                {
+                    guard.rebuild_sleep_router();
+                }
                 guard.record_host_telemetry(0, 0, 0.0);
                 (guard.intero, guard.regime, sleeper.current_ms)
             } else {
                 (InteroceptiveState::default(), RegimeCode::SleepOptimize, sleeper.current_ms)
             };
-            sleeper.on_idle_cycle(intero_now);
             println!(
                 "[euglena] state={:?} regime={} mode_sleep={}ms power={:.2} next_sleep={}ms (idle_cycles={})",
                 sleeper.state, regime_now.as_str(), sleep_step, intero_now.power_level, sleeper.current_ms, sleeper.idle_cycles
@@ -1179,5 +1186,68 @@ mod tests {
         assert_eq!(*hydrated.debug_write_gate.lock().unwrap(), 10, "stale debug epoch must be skipped");
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn sleep_router_hierarchical_soft_experts_conflict_and_invalidation() {
+        let mut brain = EuglenaBrain::new();
+        brain.ingest_content(
+            "cosmos.md",
+            FileInterpreter::KnownRagText { format: "md".into() },
+            "Universe contains galaxies. Gravity shapes stars. Stars create carbon. Life persists.",
+        ).unwrap();
+        brain.ingest_content(
+            "ethics.md",
+            FileInterpreter::KnownRagText { format: "md".into() },
+            "Conscience guides honesty. Stars inspire wonder. Honesty creates trust. Life persists.",
+        ).unwrap();
+        brain.ingest_content(
+            "biology.md",
+            FileInterpreter::KnownRagText { format: "md".into() },
+            "Cells absorb nutrients. Water nourishes life.",
+        ).unwrap();
+        brain.ingest_content(
+            "mechanics.md",
+            FileInterpreter::KnownRagText { format: "md".into() },
+            "Force moves stone. Friction generates heat. Life resists entropy.",
+        ).unwrap();
+
+        // 1. Rebuild SleepRouterIndex (epoch matches state_epoch, L0/L1/L2 + bridge on non-trivial shared concept)
+        brain.rebuild_sleep_router();
+        assert_eq!(brain.sleep_router.epoch, brain.state_epoch);
+        assert_eq!(brain.sleep_router.expert_meta.len(), 4);
+        assert!(!brain.sleep_router.clusters.is_empty());
+        assert!(!brain.sleep_router.bridges.is_empty(), "non-trivial concept `stars` (2/4 docs) should bridge experts");
+        // Verify ubiquitous `life` (4/4 docs) was damped and did NOT create bridges
+        let life_id = canonical_concept_id("life", PartOfSpeech::Noun);
+        assert!(brain.sleep_router.bridges.iter().all(|b| b.shared_concept != life_id));
+        // `stars` has conflicting targets across `cosmos.md` (stars create carbon) & other edges if overlapping; test explicit conflict too
+        brain.ingest_content(
+            "cosmos_alt.md",
+            FileInterpreter::KnownRagText { format: "md".into() },
+            "Stars create nitrogen.",
+        ).unwrap();
+        brain.rebuild_sleep_router();
+        assert!(!brain.sleep_router.conflicts.is_empty(), "conflicting expert facts should be preserved, not flattened");
+
+        // 2. Soft top-k expert blend surfaces `experts=[...]` and `conflicts=[...]`
+        let ans = brain.ask_as("user", "What do stars create in universe?", None);
+        assert!(ans.contains("experts=[") && ans.contains("conflicts=["), "expected soft experts & conflict preservation: {ans}");
+
+        // 3. Epoch invalidation on new DeltaStored/Added prevents stale router reuse
+        let old_epoch = brain.sleep_router.epoch;
+        brain.ingest_content(
+            "cosmos.md",
+            FileInterpreter::KnownRagText { format: "md".into() },
+            "Universe contains galaxies and nebulae.",
+        ).unwrap();
+        assert_ne!(brain.sleep_router.epoch, brain.state_epoch);
+        assert_eq!(brain.sleep_router.epoch, old_epoch);
+
+        // 4. PreserveEnergy collapses L2 blend cleanly to L0/L1 shallow expert (k=1)
+        brain.rebuild_sleep_router();
+        brain.intero = InteroceptiveState { power_level: 0.10, thermal_load: 0.90, fatigue: 0.95 };
+        let low_ans = brain.ask_as("user", "What do stars create?", None);
+        assert!(low_ans.contains("mode=preserve_energy") && !low_ans.contains("experts=["), "expected k=1 collapse under PreserveEnergy: {low_ans}");
     }
 }
