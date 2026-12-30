@@ -47,6 +47,10 @@
 | [02-perception-representation-and-concepts.md](./02-perception-representation-and-concepts.md) | Sensations → Perceptions → Abstract Representations; thinking operations; dual hierarchical/associative Concept Vectors; Memory & Forgetting |
 | [03-intelligence-language-and-imagination.md](./03-intelligence-language-and-imagination.md) | Intelligence (`value / effort`), Holistic vs. Analytic tools, novel solving → optimization → standardization, Imagination, Voice+Visual → Communication → Language |
 | [04-affect-morals-reality-and-self.md](./04-affect-morals-reality-and-self.md) | Temperament vs. Character, Emotions vs. Sentiments, Moral Boundaries, Reality Testing & Self/World boundary, Self-Awareness (`"I am"`) |
+| [adn/](./adn/README.md) | Genetic semantic tokenization rules (vs. LLM byte tokens), morpheme/compound validity (`pre + conscience -> preconscience`), unknown & random noise resolution |
+| [outsideworld/](./outsideworld/README.md) | Grounded canonical real-life concepts, sensory phenomena, kinship, artifacts, and causal laws ([world-ontology.tsv](./outsideworld/world-ontology.tsv)) |
+| [innerworld/](./innerworld/README.md) | Internal thoughts, working hypotheses, unresolved/tentative words, noise quarantine, and dictionary snapshot ([thoughts.tsv](./innerworld/thoughts.tsv)) |
+| [euglena.rs](./euglena.rs) | Pure-Rust `std` adaptive folder organism: `inotify` wakeup + exponential sleep, Vector+Graph dictionary, `adn` composition, diff-only RAG, equivalence & QA |
 
 ---
 

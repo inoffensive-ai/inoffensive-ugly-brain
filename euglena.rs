@@ -1,21 +1,11 @@
-//! `euglena` — Adaptive filesystem organism & ontology-aware semantic RAG daemon (pure Rust `std`).
-//!
-//! Lifecycle:
-//! - Dormant/Resting -> exponentially increases sleep interval when nothing changes (`min_sleep` -> `max_sleep`),
-//!   while listening on Linux `inotify` (`IN_CLOSE_WRITE | IN_CREATE | IN_MODIFY | IN_MOVED_TO`) via `poll()`.
-//! - Active -> wakes immediately on an `fs.file` write event (or poll cycle), identifies file type
-//!   (known registry -> `file --brief --mime-type` -> optional online resolver hook), parses text into
-//!   a **Semantic Blob Vector** + **Token-Indexed Concept Ontology Graph**.
-//! - Multi-word expression dictionary collapses known expressions into single concept IDs, categorizes
-//!   grammatical (`Noun`/`Verb`/...) + clause (`Subject`/`Predicate`/`Object`) roles, attaches multi-value
-//!   ontology attributes per node (e.g. `rel="aunt, sister"`), stores **only diffs** when re-ingested,
-//!   detects semantic equivalence across files, and answers natural-language queries.
+//! `euglena` — Adaptive filesystem organism, DNA (`adn`) semantic tokenizer, Vector+Graph
+//! dictionary, `outsideworld`/`innerworld` separation, and diff-based RAG daemon (pure Rust `std`).
 //!
 //! Build & Test:
 //!   rustc --edition 2021 -O euglena.rs -o euglena
 //!   rustc --edition 2021 --test euglena.rs -o euglena_test && ./euglena_test
-//!   ./euglena watch <dir> [--state euglena_state.tsv]
-//!   ./euglena compare <file_a> <file_b>
+//!   ./euglena watch <dir> [workspace_root]
+//!   ./euglena compare <file_a> <file_b> [workspace_root]
 //!   ./euglena ask <dir> "<question>"
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -114,7 +104,6 @@ impl InotifyWatcher {
         Ok(())
     }
 
-    /// Sleep up to `timeout_ms`, waking immediately if an `fs.file` write event arrives.
     fn wait_events(&mut self, timeout_ms: i32) -> Vec<PathBuf> {
         let mut pfd = PollFd {
             fd: self.fd,
@@ -197,12 +186,14 @@ pub enum FileInterpreter {
 
 pub trait OnlineSchemaResolver {
     fn lookup_interpreter(&self, mime_or_ext: &str) -> Option<String>;
+    fn lookup_word_semantics(&self, _word: &str) -> Option<(PartOfSpeech, Vec<String>)> {
+        None
+    }
 }
 
 pub struct DefaultOnlineResolver;
 
 impl OnlineSchemaResolver for DefaultOnlineResolver {
-    /// Checks local/curated MIME knowledge; hook point for live HTTP fetch when enabled.
     fn lookup_interpreter(&self, mime_or_ext: &str) -> Option<String> {
         match mime_or_ext {
             "application/x-ndjson" | "application/jsonl" => Some("https://jsonlines.org/".to_string()),
@@ -226,7 +217,6 @@ pub fn identify_file_type(
         }
     }
 
-    // Fallback 1: invoke system `file --brief --mime-type`
     if let Ok(out) = Command::new("file")
         .args(["--brief", "--mime-type"])
         .arg(path)
@@ -255,10 +245,11 @@ pub fn identify_file_type(
 }
 
 // ============================================================================
-// 3. Dictionary, Multi-Word Expression Tokenizer, POS + Clause Categorization
+// 3. `adn/` Genetic Semantic Tokenization & Morpheme Composition Rules
 // ============================================================================
 
 pub type ConceptId = u32;
+const BLOB_DIMS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PartOfSpeech {
@@ -270,7 +261,27 @@ pub enum PartOfSpeech {
     Preposition,
     Conjunction,
     Relation,
+    Prefix,
+    Suffix,
     Unknown,
+}
+
+impl PartOfSpeech {
+    fn from_str(s: &str) -> Self {
+        match s.trim() {
+            "Noun" => Self::Noun,
+            "Verb" => Self::Verb,
+            "Adjective" => Self::Adjective,
+            "Adverb" => Self::Adverb,
+            "Pronoun" => Self::Pronoun,
+            "Preposition" => Self::Preposition,
+            "Conjunction" => Self::Conjunction,
+            "Relation" => Self::Relation,
+            "Prefix" => Self::Prefix,
+            "Suffix" => Self::Suffix,
+            _ => Self::Unknown,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -282,21 +293,221 @@ pub enum ClauseRole {
     Attribute,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WordGrounding {
+    Canonical,
+    Composed,
+    InferredContext,
+    UnresolvedNoise,
+}
+
+#[derive(Debug, Clone)]
+pub struct PrefixRule {
+    pub tag: String,
+    pub allowed_stem_pos: BTreeSet<PartOfSpeech>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SuffixRule {
+    pub target_pos: PartOfSpeech,
+    pub allowed_stem_pos: BTreeSet<PartOfSpeech>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompositionSpec {
+    pub combined: String,
+    pub pos: PartOfSpeech,
+    pub tags: Vec<String>,
+}
+
+/// Genetic tokenization rules (`adn/`): unlike statistical LLM byte/BPE chunks,
+/// every rule preserves/verifies real semantic morpheme composition.
+#[derive(Debug, Clone)]
+pub struct AdnRules {
+    pub prefixes: BTreeMap<String, PrefixRule>,
+    pub suffixes: BTreeMap<String, SuffixRule>,
+    pub compose_valid: HashMap<(String, String), CompositionSpec>,
+    pub compose_blocked: HashMap<(String, String), String>,
+}
+
+impl AdnRules {
+    pub fn defaults() -> Self {
+        let mut r = Self {
+            prefixes: BTreeMap::new(),
+            suffixes: BTreeMap::new(),
+            compose_valid: HashMap::new(),
+            compose_blocked: HashMap::new(),
+        };
+        let def_prefixes = [
+            ("pre", "temporal_before", [PartOfSpeech::Noun, PartOfSpeech::Verb, PartOfSpeech::Adjective].as_slice()),
+            ("un", "negation", [PartOfSpeech::Adjective, PartOfSpeech::Verb].as_slice()),
+            ("re", "repetition", [PartOfSpeech::Verb, PartOfSpeech::Noun].as_slice()),
+            ("dis", "reversal", [PartOfSpeech::Verb, PartOfSpeech::Adjective].as_slice()),
+            ("sub", "hierarchy_below", [PartOfSpeech::Noun, PartOfSpeech::Adjective].as_slice()),
+            ("anti", "opposition", [PartOfSpeech::Noun, PartOfSpeech::Adjective].as_slice()),
+            ("non", "exclusion", [PartOfSpeech::Noun, PartOfSpeech::Adjective].as_slice()),
+            ("meta", "self_reference", [PartOfSpeech::Noun, PartOfSpeech::Adjective].as_slice()),
+            ("self", "reflexive_agent", [PartOfSpeech::Noun, PartOfSpeech::Adjective].as_slice()),
+        ];
+        for (p, tag, allowed) in def_prefixes {
+            r.prefixes.insert(
+                p.to_string(),
+                PrefixRule {
+                    tag: tag.to_string(),
+                    allowed_stem_pos: allowed.iter().copied().collect(),
+                },
+            );
+        }
+        let def_suffixes = [
+            ("ness", PartOfSpeech::Noun, [PartOfSpeech::Adjective].as_slice()),
+            ("tion", PartOfSpeech::Noun, [PartOfSpeech::Verb].as_slice()),
+            ("ment", PartOfSpeech::Noun, [PartOfSpeech::Verb].as_slice()),
+            ("able", PartOfSpeech::Adjective, [PartOfSpeech::Verb, PartOfSpeech::Noun].as_slice()),
+            ("less", PartOfSpeech::Adjective, [PartOfSpeech::Noun].as_slice()),
+            ("ful", PartOfSpeech::Adjective, [PartOfSpeech::Noun].as_slice()),
+            ("ly", PartOfSpeech::Adverb, [PartOfSpeech::Adjective].as_slice()),
+            ("ize", PartOfSpeech::Verb, [PartOfSpeech::Noun, PartOfSpeech::Adjective].as_slice()),
+        ];
+        for (suf, tgt, allowed) in def_suffixes {
+            r.suffixes.insert(
+                suf.to_string(),
+                SuffixRule {
+                    target_pos: tgt,
+                    allowed_stem_pos: allowed.iter().copied().collect(),
+                },
+            );
+        }
+        r.compose_valid.insert(
+            ("pre".into(), "conscience".into()),
+            CompositionSpec {
+                combined: "preconscience".into(),
+                pos: PartOfSpeech::Noun,
+                tags: vec!["cognition".into(), "proto_awareness".into(), "temporal_before".into()],
+            },
+        );
+        r.compose_valid.insert(
+            ("self".into(), "aware".into()),
+            CompositionSpec {
+                combined: "selfaware".into(),
+                pos: PartOfSpeech::Adjective,
+                tags: vec!["consciousness".into(), "metacognition".into()],
+            },
+        );
+        r.compose_blocked.insert(("un".into(), "between".into()), "invalid_non_gradable_preposition".into());
+        r.compose_blocked.insert(("pre".into(), "table".into()), "no_temporal_process_semantics".into());
+        r.compose_blocked.insert(("re".into(), "stone".into()), "non_actionable_material_noun".into());
+        r
+    }
+
+    pub fn load_tsv(&mut self, path: &Path) -> Result<(), String> {
+        let content = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            match cols.first().copied() {
+                Some("PREFIX") if cols.len() >= 4 => {
+                    let allowed = cols[3].split(',').map(PartOfSpeech::from_str).collect();
+                    self.prefixes.insert(
+                        normalize_phrase(cols[1]),
+                        PrefixRule {
+                            tag: cols[2].trim().to_string(),
+                            allowed_stem_pos: allowed,
+                        },
+                    );
+                }
+                Some("SUFFIX") if cols.len() >= 4 => {
+                    let allowed = cols[3].split(',').map(PartOfSpeech::from_str).collect();
+                    self.suffixes.insert(
+                        normalize_phrase(cols[1]),
+                        SuffixRule {
+                            target_pos: PartOfSpeech::from_str(cols[2]),
+                            allowed_stem_pos: allowed,
+                        },
+                    );
+                }
+                Some("COMPOSE_VALID") if cols.len() >= 6 => {
+                    let tags = cols[5].split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                    self.compose_valid.insert(
+                        (normalize_phrase(cols[1]), normalize_phrase(cols[2])),
+                        CompositionSpec {
+                            combined: normalize_phrase(cols[3]),
+                            pos: PartOfSpeech::from_str(cols[4]),
+                            tags,
+                        },
+                    );
+                }
+                Some("COMPOSE_BLOCK") if cols.len() >= 4 => {
+                    self.compose_blocked.insert(
+                        (normalize_phrase(cols[1]), normalize_phrase(cols[2])),
+                        cols[3].trim().to_string(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Heuristic filter differentiating plausible natural/technical words from random gibberish strings.
+pub fn looks_like_random_noise(w: &str) -> bool {
+    if w.len() <= 1 {
+        return false;
+    }
+    let has_digit = w.chars().any(|c| c.is_ascii_digit());
+    let has_alpha = w.chars().any(|c| c.is_ascii_alphabetic());
+    if has_digit && has_alpha {
+        // Mixed alphanumeric strings like "zx9q2" not recognized as canonical words are treated cautiously
+        return true;
+    }
+    let vowels = w.chars().filter(|c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y')).count();
+    if w.len() >= 4 && vowels == 0 {
+        return true;
+    }
+    // Excessive consecutive consonants (> 4) usually indicates random keyboard mashing
+    let mut streak = 0usize;
+    for ch in w.chars() {
+        if ch.is_ascii_alphabetic() && !matches!(ch, 'a' | 'e' | 'i' | 'o' | 'u' | 'y') {
+            streak += 1;
+            if streak >= 5 {
+                return true;
+            }
+        } else {
+            streak = 0;
+        }
+    }
+    false
+}
+
+// ============================================================================
+// 4. Dictionary as Semantic Vector + Graph + Rule Graph (`ConceptDictionary`)
+// ============================================================================
+
 #[derive(Debug, Clone)]
 pub struct DictionaryEntry {
     pub id: ConceptId,
     pub surface: String,
     pub pos: PartOfSpeech,
-    pub ontology_tags: Vec<String>,
+    pub grounding: WordGrounding,
+    pub ontology_tags: BTreeSet<String>,
+    pub attrs: BTreeMap<String, BTreeSet<String>>,
+    /// Dictionary-resident meaning vector (updated from tags, morphemes, and graph links).
+    pub meaning_vec: [f32; BLOB_DIMS],
+    /// Dictionary-resident semantic/ontology links: `(relation_id, target_id) -> weight`.
+    pub links: BTreeMap<(ConceptId, ConceptId), f32>,
 }
 
-/// Token-ID dictionary supporting multi-word phrase collapse (`"artificial intelligence"` -> 1 ID)
-/// and ontological tag attachment.
+/// The dictionary itself is a semantic Vector + Graph with meanings, ontology attributes,
+/// morpheme rules, and derived-concept links attached directly to token IDs.
 pub struct ConceptDictionary {
     next_id: ConceptId,
     phrase_to_id: HashMap<String, ConceptId>,
     entries: BTreeMap<ConceptId, DictionaryEntry>,
     max_phrase_words: usize,
+    pub adn: AdnRules,
 }
 
 impl ConceptDictionary {
@@ -306,8 +517,21 @@ impl ConceptDictionary {
             phrase_to_id: HashMap::new(),
             entries: BTreeMap::new(),
             max_phrase_words: 1,
+            adn: AdnRules::defaults(),
         };
-        // Seed common multi-word expressions as single atomic concepts
+
+        // Seed prefixes & suffixes in the dictionary so morphemes themselves carry concept IDs + vectors
+        let prefixes: Vec<(String, String)> = d
+            .adn
+            .prefixes
+            .iter()
+            .map(|(k, v)| (k.clone(), v.tag.clone()))
+            .collect();
+        for (p, tag) in prefixes {
+            d.register_with_grounding(&p, PartOfSpeech::Prefix, WordGrounding::Canonical, &[&tag, "morpheme"]);
+        }
+
+        // Multi-word expressions tokenized as 1 semantic concept
         d.register("operating system", PartOfSpeech::Noun, &["system", "software"]);
         d.register("artificial intelligence", PartOfSpeech::Noun, &["ai", "cognition"]);
         d.register("neural network", PartOfSpeech::Noun, &["ai", "model"]);
@@ -320,7 +544,6 @@ impl ConceptDictionary {
         d.register("belongs to", PartOfSpeech::Verb, &["ownership", "hierarchy"]);
         d.register("is a", PartOfSpeech::Relation, &["taxonomy", "inheritance"]);
 
-        // Seed core verbs, pronouns, prepositions, conjunctions
         for w in [
             "is", "are", "was", "were", "has", "have", "had", "reads", "read", "writes", "write",
             "watches", "watch", "sleeps", "sleep", "wakes", "wake", "learns", "learn", "creates",
@@ -338,20 +561,40 @@ impl ConceptDictionary {
         for w in ["and", "or", "but", "then", "if", "when", "because", "while"] {
             d.register(w, PartOfSpeech::Conjunction, &["connector"]);
         }
+        for (w, pos, tag) in [
+            ("derived_from", PartOfSpeech::Relation, "morphology"),
+            ("conscience", PartOfSpeech::Noun, "psychology"),
+            ("aware", PartOfSpeech::Adjective, "cognition"),
+            ("table", PartOfSpeech::Noun, "artifact"),
+            ("stone", PartOfSpeech::Noun, "matter"),
+        ] {
+            d.register(w, pos, &[tag]);
+        }
         d
     }
 
     pub fn register(&mut self, phrase: &str, pos: PartOfSpeech, tags: &[&str]) -> ConceptId {
+        self.register_with_grounding(phrase, pos, WordGrounding::Canonical, tags)
+    }
+
+    pub fn register_with_grounding(
+        &mut self,
+        phrase: &str,
+        pos: PartOfSpeech,
+        grounding: WordGrounding,
+        tags: &[&str],
+    ) -> ConceptId {
         let norm = normalize_phrase(phrase);
         if let Some(&id) = self.phrase_to_id.get(&norm) {
             if let Some(e) = self.entries.get_mut(&id) {
                 for t in tags {
-                    let ts = (*t).to_string();
-                    if !e.ontology_tags.contains(&ts) {
-                        e.ontology_tags.push(ts);
-                    }
+                    e.ontology_tags.insert((*t).to_string());
+                }
+                if grounding == WordGrounding::Canonical {
+                    e.grounding = WordGrounding::Canonical;
                 }
             }
+            self.recompute_entry_vector(id);
             return id;
         }
         let words = norm.split_whitespace().count();
@@ -360,6 +603,7 @@ impl ConceptDictionary {
         }
         let id = self.next_id;
         self.next_id += 1;
+        let tag_set: BTreeSet<String> = tags.iter().map(|s| (*s).to_string()).collect();
         self.phrase_to_id.insert(norm.clone(), id);
         self.entries.insert(
             id,
@@ -367,19 +611,207 @@ impl ConceptDictionary {
                 id,
                 surface: norm,
                 pos,
-                ontology_tags: tags.iter().map(|s| (*s).to_string()).collect(),
+                grounding,
+                ontology_tags: tag_set,
+                attrs: BTreeMap::new(),
+                meaning_vec: [0.0; BLOB_DIMS],
+                links: BTreeMap::new(),
             },
         );
+        self.recompute_entry_vector(id);
         id
     }
 
-    pub fn register_or_infer(&mut self, word: &str) -> ConceptId {
+    pub fn add_attr(&mut self, id: ConceptId, key: &str, vals: &[&str]) {
+        if let Some(e) = self.entries.get_mut(&id) {
+            let set = e.attrs.entry(key.to_string()).or_default();
+            for v in vals {
+                set.insert((*v).to_string());
+            }
+        }
+        self.recompute_entry_vector(id);
+    }
+
+    pub fn add_link(&mut self, src: ConceptId, rel_surface: &str, dst: ConceptId, weight: f32) {
+        let rel_id = self.register(rel_surface, PartOfSpeech::Relation, &["dict_rule"]);
+        if let Some(e) = self.entries.get_mut(&src) {
+            let entry = e.links.entry((rel_id, dst)).or_insert(0.0);
+            if weight > *entry {
+                *entry = weight;
+            }
+        }
+        self.recompute_entry_vector(src);
+    }
+
+    fn recompute_entry_vector(&mut self, id: ConceptId) {
+        let Some(entry) = self.entries.get(&id).cloned() else {
+            return;
+        };
+        let mut vec = basis_vec_for_seed(id, 1.0);
+        for tag in &entry.ontology_tags {
+            let h = stable_hash(tag.as_bytes());
+            add_hashed(&mut vec, h, 0.45);
+        }
+        for (k, vals) in &entry.attrs {
+            add_hashed(&mut vec, stable_hash(k.as_bytes()), 0.30);
+            for v in vals {
+                add_hashed(&mut vec, stable_hash(v.as_bytes()), 0.35);
+            }
+        }
+        for (&(rel, dst), &w) in &entry.links {
+            add_hashed(&mut vec, rel, 0.25 * w);
+            add_hashed(&mut vec, dst, 0.50 * w);
+        }
+        normalize_vec(&mut vec);
+        if let Some(e) = self.entries.get_mut(&id) {
+            e.meaning_vec = vec;
+        }
+    }
+
+    /// Try combining `left + right` via `adn` composition rules (e.g. `pre` + `conscience` -> `preconscience`).
+    /// Returns `Ok(Some(id))` if composed, `Ok(None)` if not a rule, or `Err(block_reason)` if explicitly invalid.
+    pub fn try_compose_pair(&mut self, left: &str, right: &str) -> Result<Option<ConceptId>, String> {
+        let l = normalize_phrase(left);
+        let r = normalize_phrase(right);
+        if let Some(reason) = self.adn.compose_blocked.get(&(l.clone(), r.clone())) {
+            return Err(format!("blocked composition `{l}` + `{r}`: {reason}"));
+        }
+        if let Some(spec) = self.adn.compose_valid.get(&(l.clone(), r.clone())).cloned() {
+            let tag_refs: Vec<&str> = spec.tags.iter().map(String::as_str).collect();
+            let cid = self.register_with_grounding(&spec.combined, spec.pos, WordGrounding::Composed, &tag_refs);
+            let lid = self.register_or_resolve(&l, None).0;
+            let rid = self.register_or_resolve(&r, None).0;
+            self.add_link(cid, "derived_from", lid, 0.6);
+            self.add_link(cid, "derived_from", rid, 1.0);
+            self.blend_composed_vec(cid, lid, rid);
+            return Ok(Some(cid));
+        }
+        // Productive prefix rule: if `l` is a prefix and `r` is a known concept whose POS matches `allowed_stem_pos`
+        if let Some(prule) = self.adn.prefixes.get(&l).cloned() {
+            if let Some(rid) = self.lookup_id(&r) {
+                let r_entry = self.get(rid).unwrap().clone();
+                if prule.allowed_stem_pos.contains(&r_entry.pos) {
+                    let combined = format!("{l}{r}");
+                    let cid = self.register_with_grounding(
+                        &combined,
+                        r_entry.pos,
+                        WordGrounding::Composed,
+                        &[&prule.tag, "composed"],
+                    );
+                    let lid = self.register_or_resolve(&l, None).0;
+                    self.add_link(cid, "derived_from", lid, 0.6);
+                    self.add_link(cid, "derived_from", rid, 1.0);
+                    self.blend_composed_vec(cid, lid, rid);
+                    return Ok(Some(cid));
+                } else {
+                    return Err(format!(
+                        "blocked prefix rule: `{l}` requires {:?}, got `{r}` ({:?})",
+                        prule.allowed_stem_pos, r_entry.pos
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn blend_composed_vec(&mut self, cid: ConceptId, lid: ConceptId, rid: ConceptId) {
+        let lv = self.entries.get(&lid).map(|e| e.meaning_vec).unwrap_or([0.0; BLOB_DIMS]);
+        let rv = self.entries.get(&rid).map(|e| e.meaning_vec).unwrap_or([0.0; BLOB_DIMS]);
+        if let Some(c) = self.entries.get_mut(&cid) {
+            for i in 0..BLOB_DIMS {
+                c.meaning_vec[i] = 0.35 * lv[i] + 0.65 * rv[i] + 0.20 * c.meaning_vec[i];
+            }
+            normalize_vec(&mut c.meaning_vec);
+        }
+    }
+
+    /// Resolve a single surface word: exact lookup -> single-word morphological decomposition ->
+    /// online resolver hook -> `InferredContext` vs `UnresolvedNoise` -> store into dictionary.
+    pub fn register_or_resolve(
+        &mut self,
+        word: &str,
+        resolver: Option<&dyn OnlineSchemaResolver>,
+    ) -> (ConceptId, Option<String>) {
         let norm = normalize_phrase(word);
         if let Some(&id) = self.phrase_to_id.get(&norm) {
-            return id;
+            return (id, None);
         }
+
+        // Single-word morphological decomposition, e.g. "preconscience" -> ("pre", "conscience")
+        let prefixes: Vec<String> = self.adn.prefixes.keys().cloned().collect();
+        for p in prefixes {
+            if norm.len() > p.len() + 2 && norm.starts_with(&p) {
+                let stem = &norm[p.len()..];
+                if self.lookup_id(stem).is_some() {
+                    match self.try_compose_pair(&p, stem) {
+                        Ok(Some(cid)) => {
+                            return (cid, Some(format!("composed `{norm}` from `{p}` + `{stem}`")));
+                        }
+                        Err(reason) => {
+                            let id = self.register_with_grounding(
+                                &norm,
+                                PartOfSpeech::Unknown,
+                                WordGrounding::UnresolvedNoise,
+                                &["blocked_composition"],
+                            );
+                            return (id, Some(reason));
+                        }
+                        Ok(None) => {}
+                    }
+                }
+            }
+        }
+
+        // Suffix decomposition, e.g. "aware" + "ness"
+        let suffixes: Vec<(String, SuffixRule)> =
+            self.adn.suffixes.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        for (suf, srule) in suffixes {
+            if norm.len() > suf.len() + 2 && norm.ends_with(&suf) {
+                let stem = &norm[..norm.len() - suf.len()];
+                if let Some(sid) = self.lookup_id(stem) {
+                    let spos = self.get(sid).unwrap().pos;
+                    if srule.allowed_stem_pos.contains(&spos) {
+                        let cid = self.register_with_grounding(
+                            &norm,
+                            srule.target_pos,
+                            WordGrounding::Composed,
+                            &["suffixed"],
+                        );
+                        self.add_link(cid, "derived_from", sid, 1.0);
+                        return (cid, Some(format!("derived `{norm}` from `{stem}` + `-{suf}`")));
+                    }
+                }
+            }
+        }
+
+        // Check optional online lexical hook
+        if let Some(res) = resolver {
+            if let Some((pos, tags)) = res.lookup_word_semantics(&norm) {
+                let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+                let cid = self.register_with_grounding(&norm, pos, WordGrounding::Canonical, &refs);
+                return (cid, Some(format!("resolved `{norm}` online")));
+            }
+        }
+
+        // Unknown word: distinguish random noise vs plausible new meaningful concept
+        if looks_like_random_noise(&norm) {
+            let cid = self.register_with_grounding(
+                &norm,
+                PartOfSpeech::Unknown,
+                WordGrounding::UnresolvedNoise,
+                &["noise_quarantine"],
+            );
+            return (cid, Some(format!("quarantined random/noise word `{norm}`")));
+        }
+
         let pos = infer_pos(&norm);
-        self.register(&norm, pos, &[])
+        let cid = self.register_with_grounding(
+            &norm,
+            pos,
+            WordGrounding::InferredContext,
+            &["tentative_new_word"],
+        );
+        (cid, Some(format!("learned tentative new word `{norm}` ({pos:?})")))
     }
 
     pub fn get(&self, id: ConceptId) -> Option<&DictionaryEntry> {
@@ -388,6 +820,36 @@ impl ConceptDictionary {
 
     pub fn lookup_id(&self, phrase: &str) -> Option<ConceptId> {
         self.phrase_to_id.get(&normalize_phrase(phrase)).copied()
+    }
+}
+
+fn stable_hash(bytes: &[u8]) -> u32 {
+    let mut h: u32 = 2166136261;
+    for &b in bytes {
+        h ^= b as u32;
+        h = h.wrapping_mul(16777619);
+    }
+    h
+}
+
+fn add_hashed(vec: &mut [f32; BLOB_DIMS], seed: u32, w: f32) {
+    let bucket = ((seed as usize).wrapping_mul(2654435761)) % BLOB_DIMS;
+    let sign = if ((seed ^ (seed >> 3)) & 1) == 0 { 1.0 } else { -1.0 };
+    vec[bucket] += sign * w;
+}
+
+fn basis_vec_for_seed(seed: u32, w: f32) -> [f32; BLOB_DIMS] {
+    let mut v = [0.0f32; BLOB_DIMS];
+    add_hashed(&mut v, seed, w);
+    v
+}
+
+fn normalize_vec(v: &mut [f32; BLOB_DIMS]) {
+    let n: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if n > 0.0 {
+        for x in v.iter_mut() {
+            *x /= n;
+        }
     }
 }
 
@@ -410,12 +872,64 @@ fn infer_pos(w: &str) -> PartOfSpeech {
     }
 }
 
+// ============================================================================
+// 5. Clause & Attribute Parsing + InnerWorld Thoughts
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct ThoughtRecord {
+    pub ts_ms: u128,
+    pub kind: String,
+    pub confidence: f32,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InnerWorld {
+    pub thoughts: Vec<ThoughtRecord>,
+    pub tentative_concepts: BTreeSet<ConceptId>,
+    pub quarantined_noise: BTreeSet<ConceptId>,
+}
+
+impl InnerWorld {
+    pub fn record(&mut self, kind: &str, confidence: f32, detail: String) {
+        self.thoughts.push(ThoughtRecord {
+            ts_ms: now_ms(),
+            kind: kind.to_string(),
+            confidence,
+            detail,
+        });
+        if self.thoughts.len() > 2048 {
+            let drain = self.thoughts.len() - 2048;
+            self.thoughts.drain(..drain);
+        }
+    }
+
+    pub fn save_tsv(&self, path: &Path) -> Result<(), String> {
+        if let Some(p) = path.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        let mut out = String::from("# euglena innerworld thoughts\n# THOUGHT\tts_ms\tkind\tconfidence\tdetail\n");
+        for t in &self.thoughts {
+            out.push_str(&format!(
+                "THOUGHT\t{}\t{}\t{:.2}\t{}\n",
+                t.ts_ms,
+                t.kind,
+                t.confidence,
+                t.detail.replace('\t', " ").replace('\n', " ")
+            ));
+        }
+        fs::write(path, out).map_err(|e| e.to_string())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AnalyzedToken {
     pub concept_id: ConceptId,
     pub surface: String,
     pub pos: PartOfSpeech,
     pub role: ClauseRole,
+    pub grounding: WordGrounding,
     pub attrs: BTreeMap<String, Vec<String>>,
 }
 
@@ -431,9 +945,12 @@ pub struct ParsedClause {
 
 const STOPWORDS: &[&str] = &["the", "a", "an", "this", "that", "these", "those", "very", "just"];
 
-/// Split raw text into clauses/sentences, collapsing multi-word dictionary expressions into 1 concept ID,
-/// extracting inline `key="val, val2"` attributes (such as `rel="aunt, sister"`), and assigning POS + clause roles.
-pub fn parse_text_into_clauses(dict: &mut ConceptDictionary, text: &str) -> Vec<ParsedClause> {
+pub fn parse_text_into_clauses(
+    dict: &mut ConceptDictionary,
+    inner: &mut InnerWorld,
+    resolver: Option<&dyn OnlineSchemaResolver>,
+    text: &str,
+) -> Vec<ParsedClause> {
     let mut clauses = Vec::new();
     for raw_line in split_clauses(text) {
         let trimmed = raw_line.trim();
@@ -446,8 +963,7 @@ pub fn parse_text_into_clauses(dict: &mut ConceptDictionary, text: &str) -> Vec<
             continue;
         }
 
-        // Longest-match greedy multi-word expression collapsing
-        let mut raw_concepts: Vec<(ConceptId, String, PartOfSpeech)> = Vec::new();
+        let mut raw_concepts: Vec<(ConceptId, String, PartOfSpeech, WordGrounding)> = Vec::new();
         let mut i = 0usize;
         while i < words.len() {
             let max_span = dict.max_phrase_words.min(words.len() - i);
@@ -461,37 +977,76 @@ pub fn parse_text_into_clauses(dict: &mut ConceptDictionary, text: &str) -> Vec<
             }
             if let Some((span, id)) = matched {
                 let e = dict.get(id).unwrap().clone();
-                raw_concepts.push((id, e.surface, e.pos));
+                raw_concepts.push((id, e.surface, e.pos, e.grounding));
                 i += span;
-            } else {
-                let w = &words[i];
-                if !STOPWORDS.contains(&w.as_str()) {
-                    let id = dict.register_or_infer(w);
-                    let e = dict.get(id).unwrap().clone();
-                    raw_concepts.push((id, e.surface, e.pos));
-                }
-                i += 1;
+                continue;
             }
+
+            // Try adjacent 2-word ADN composition (e.g. `pre conscience` -> `preconscience`)
+            if i + 1 < words.len() {
+                match dict.try_compose_pair(&words[i], &words[i + 1]) {
+                    Ok(Some(cid)) => {
+                        let e = dict.get(cid).unwrap().clone();
+                        inner.record(
+                            "adn_compose",
+                            0.85,
+                            format!("composed `{}` + `{}` -> `{}`", words[i], words[i + 1], e.surface),
+                        );
+                        raw_concepts.push((cid, e.surface, e.pos, e.grounding));
+                        i += 2;
+                        continue;
+                    }
+                    Err(reason) => {
+                        inner.record("adn_block", 0.90, reason);
+                    }
+                    Ok(None) => {}
+                }
+            }
+
+            let w = &words[i];
+            if !STOPWORDS.contains(&w.as_str()) {
+                let (id, note) = dict.register_or_resolve(w, resolver);
+                let e = dict.get(id).unwrap().clone();
+                if let Some(msg) = note {
+                    match e.grounding {
+                        WordGrounding::InferredContext => {
+                            inner.tentative_concepts.insert(id);
+                            inner.record("unknown_word_inferred", 0.55, msg);
+                        }
+                        WordGrounding::UnresolvedNoise => {
+                            inner.quarantined_noise.insert(id);
+                            inner.record("noise_quarantine", 0.15, msg);
+                        }
+                        WordGrounding::Composed => {
+                            inner.record("adn_decompose", 0.85, msg);
+                        }
+                        WordGrounding::Canonical => {
+                            inner.record("online_or_canonical", 0.95, msg);
+                        }
+                    }
+                }
+                raw_concepts.push((id, e.surface, e.pos, e.grounding));
+            }
+            i += 1;
         }
 
         if raw_concepts.is_empty() {
             continue;
         }
 
-        // Categorize Subject -> Predicate -> Object around the primary Verb/Relation pivot
         let verb_pos = raw_concepts
             .iter()
-            .position(|(_, _, p)| matches!(p, PartOfSpeech::Verb | PartOfSpeech::Relation));
+            .position(|(_, _, p, _)| matches!(p, PartOfSpeech::Verb | PartOfSpeech::Relation));
 
         let mut tokens = Vec::with_capacity(raw_concepts.len());
         let mut subject_ids = Vec::new();
         let mut predicate_ids = Vec::new();
         let mut object_ids = Vec::new();
 
-        for (idx, (cid, surf, pos)) in raw_concepts.into_iter().enumerate() {
+        for (idx, (cid, surf, pos, grounding)) in raw_concepts.into_iter().enumerate() {
             let role = match verb_pos {
                 Some(vp) if idx < vp => {
-                    if matches!(pos, PartOfSpeech::Noun | PartOfSpeech::Pronoun) {
+                    if matches!(pos, PartOfSpeech::Noun | PartOfSpeech::Pronoun | PartOfSpeech::Unknown) {
                         subject_ids.push(cid);
                         ClauseRole::Subject
                     } else {
@@ -503,7 +1058,7 @@ pub fn parse_text_into_clauses(dict: &mut ConceptDictionary, text: &str) -> Vec<
                     ClauseRole::Predicate
                 }
                 Some(_) => {
-                    if matches!(pos, PartOfSpeech::Noun | PartOfSpeech::Pronoun) {
+                    if matches!(pos, PartOfSpeech::Noun | PartOfSpeech::Pronoun | PartOfSpeech::Unknown) {
                         object_ids.push(cid);
                         ClauseRole::Object
                     } else if matches!(pos, PartOfSpeech::Verb) {
@@ -514,7 +1069,7 @@ pub fn parse_text_into_clauses(dict: &mut ConceptDictionary, text: &str) -> Vec<
                     }
                 }
                 None => {
-                    if matches!(pos, PartOfSpeech::Noun | PartOfSpeech::Pronoun) {
+                    if matches!(pos, PartOfSpeech::Noun | PartOfSpeech::Pronoun | PartOfSpeech::Unknown) {
                         subject_ids.push(cid);
                         ClauseRole::Subject
                     } else {
@@ -527,6 +1082,8 @@ pub fn parse_text_into_clauses(dict: &mut ConceptDictionary, text: &str) -> Vec<
             if !inline_attrs.is_empty() && matches!(role, ClauseRole::Subject | ClauseRole::Object) {
                 for (k, vals) in &inline_attrs {
                     attrs.insert(k.clone(), vals.clone());
+                    let vrefs: Vec<&str> = vals.iter().map(String::as_str).collect();
+                    dict.add_attr(cid, k, &vrefs);
                 }
             }
             tokens.push(AnalyzedToken {
@@ -534,27 +1091,30 @@ pub fn parse_text_into_clauses(dict: &mut ConceptDictionary, text: &str) -> Vec<
                 surface: surf,
                 pos,
                 role,
+                grounding,
                 attrs,
             });
         }
 
         let mut edges = Vec::new();
         if let Some(&pred) = predicate_ids.first() {
+            let pred_name = dict.get(pred).map(|e| e.surface.clone()).unwrap_or_else(|| "rel".into());
             for &s in &subject_ids {
                 for &o in &object_ids {
                     edges.push((s, pred, o));
+                    dict.add_link(s, &pred_name, o, 0.7);
                 }
             }
         }
 
-        // Also turn inline attributes like `rel="aunt, sister"` into token-based graph edges
         if !inline_attrs.is_empty() {
             if let Some(&subj) = subject_ids.first().or_else(|| object_ids.first()) {
                 for (k, vals) in &inline_attrs {
                     let rel_id = dict.register(k, PartOfSpeech::Relation, &["ontology_attr"]);
                     for v in vals {
-                        let val_id = dict.register_or_infer(v);
+                        let (val_id, _) = dict.register_or_resolve(v, resolver);
                         edges.push((subj, rel_id, val_id));
+                        dict.add_link(subj, k, val_id, 0.9);
                     }
                 }
             }
@@ -597,7 +1157,6 @@ fn split_clauses(text: &str) -> Vec<String> {
     out
 }
 
-/// Extract `key="val1, val2"` ontology annotations from text.
 fn extract_inline_attrs(line: &str) -> BTreeMap<String, Vec<String>> {
     let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let bytes = line.as_bytes();
@@ -614,7 +1173,7 @@ fn extract_inline_attrs(line: &str) -> BTreeMap<String, Vec<String>> {
                 let raw_vals = &line[v_start..v_start + rel_end];
                 let vals: Vec<String> = raw_vals
                     .split(',')
-                    .map(|s| normalize_phrase(s))
+                    .map(normalize_phrase)
                     .filter(|s| !s.is_empty())
                     .collect();
                 if !key.is_empty() && !vals.is_empty() {
@@ -631,13 +1190,10 @@ fn extract_inline_attrs(line: &str) -> BTreeMap<String, Vec<String>> {
 
 fn lex_words(clause: &str) -> Vec<String> {
     let mut cleaned = String::with_capacity(clause.len());
-    let mut in_quotes = false;
-    // Strip inline `key="..."` metadata segments before word tokenization so `"aunt, sister"` isn't double-counted as prose
     let bytes = clause.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'=' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-            // Backtrack key in `cleaned`
             while cleaned.chars().last().map(|c| c.is_ascii_alphanumeric() || c == '_').unwrap_or(false) {
                 cleaned.pop();
             }
@@ -647,9 +1203,6 @@ fn lex_words(clause: &str) -> Vec<String> {
             }
         }
         let ch = clause[i..].chars().next().unwrap();
-        if ch == '"' {
-            in_quotes = !in_quotes;
-        }
         if ch.is_alphanumeric() || ch == '_' {
             cleaned.push(ch.to_ascii_lowercase());
         } else {
@@ -657,26 +1210,21 @@ fn lex_words(clause: &str) -> Vec<String> {
         }
         i += ch.len_utf8();
     }
-    let _ = in_quotes;
     cleaned.split_whitespace().map(|s| s.to_string()).collect()
 }
 
 // ============================================================================
-// 4. Semantic Blob Vector + Token Concept Graph + Incremental Diff RAG Store
+// 6. File Semantic Blob Vector + Token Graph + Incremental Diff RAG Store
 // ============================================================================
-
-const BLOB_DIMS: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct SemanticBlobVector {
-    /// Sparse token-ID weights (concept_id -> weighted frequency).
     pub sparse: BTreeMap<ConceptId, f32>,
-    /// Compact fixed-width dense hash projection (L2-normalized) for O(1) blob similarity.
     pub dense: [f32; BLOB_DIMS],
 }
 
 impl SemanticBlobVector {
-    pub fn from_clauses(clauses: &[ParsedClause]) -> Self {
+    pub fn from_clauses(clauses: &[ParsedClause], dict: &ConceptDictionary) -> Self {
         let mut sparse: BTreeMap<ConceptId, f32> = BTreeMap::new();
         for c in clauses {
             for t in &c.tokens {
@@ -687,26 +1235,30 @@ impl SemanticBlobVector {
                     ClauseRole::Attribute => 1.15,
                     ClauseRole::Modifier => 0.85,
                 };
-                *sparse.entry(t.concept_id).or_insert(0.0) += role_w;
+                // Unresolved noise contributes negligible weight so it never dominates meaning
+                let ground_w = match t.grounding {
+                    WordGrounding::UnresolvedNoise => 0.10,
+                    WordGrounding::InferredContext => 0.70,
+                    WordGrounding::Composed | WordGrounding::Canonical => 1.0,
+                };
+                *sparse.entry(t.concept_id).or_insert(0.0) += role_w * ground_w;
             }
         }
         let mut dense = [0.0f32; BLOB_DIMS];
         for (&cid, &w) in &sparse {
-            let bucket = ((cid as usize).wrapping_mul(2654435761)) % BLOB_DIMS;
-            let sign = if ((cid ^ (cid >> 3)) & 1) == 0 { 1.0 } else { -1.0 };
-            dense[bucket] += sign * w;
-        }
-        let norm: f32 = dense.iter().map(|v| v * v).sum::<f32>().sqrt();
-        if norm > 0.0 {
-            for v in &mut dense {
-                *v /= norm;
+            if let Some(entry) = dict.get(cid) {
+                for (i, d) in dense.iter_mut().enumerate() {
+                    *d += entry.meaning_vec[i] * w;
+                }
+            } else {
+                add_hashed(&mut dense, cid, w);
             }
         }
+        normalize_vec(&mut dense);
         Self { sparse, dense }
     }
 
     pub fn cosine(&self, other: &Self) -> f32 {
-        // Blend exact sparse concept overlap (70%) + dense blob signature (30%)
         let sparse_dot: f32 = self
             .sparse
             .iter()
@@ -719,7 +1271,6 @@ impl SemanticBlobVector {
         (0.70 * sparse_cos + 0.30 * dense_cos).clamp(-1.0, 1.0)
     }
 
-    /// Difference vector `new - old` (only non-zero changed concepts).
     pub fn diff(&self, previous: &Self) -> BTreeMap<ConceptId, f32> {
         let mut delta = BTreeMap::new();
         let mut keys: BTreeSet<ConceptId> = self.sparse.keys().copied().collect();
@@ -740,7 +1291,6 @@ pub struct GraphNode {
     pub concept_id: ConceptId,
     pub roles: BTreeSet<ClauseRole>,
     pub pos_set: BTreeSet<PartOfSpeech>,
-    /// Multi-value attributes per node, e.g. `rel -> {"aunt", "sister"}`
     pub attrs: BTreeMap<String, BTreeSet<String>>,
     pub frequency: u32,
 }
@@ -748,7 +1298,6 @@ pub struct GraphNode {
 #[derive(Debug, Clone)]
 pub struct ConceptGraph {
     pub nodes: BTreeMap<ConceptId, GraphNode>,
-    /// Token-ID triples: `(subject_id, relation_or_predicate_id, object_id) -> occurrence_count`
     pub edges: BTreeMap<(ConceptId, ConceptId, ConceptId), u32>,
 }
 
@@ -821,6 +1370,7 @@ pub enum IngestOutcome {
 
 pub struct EuglenaBrain {
     pub dict: ConceptDictionary,
+    pub inner: InnerWorld,
     pub known_rag_exts: BTreeSet<String>,
     pub files: BTreeMap<String, FileKnowledge>,
     pub resolver: Box<dyn OnlineSchemaResolver>,
@@ -834,10 +1384,64 @@ impl EuglenaBrain {
             .collect();
         Self {
             dict: ConceptDictionary::with_defaults(),
+            inner: InnerWorld::default(),
             known_rag_exts: exts,
             files: BTreeMap::new(),
             resolver: Box::new(DefaultOnlineResolver),
         }
+    }
+
+    /// Initialize brain with workspace `adn/` rules and `outsideworld/` grounded ontology.
+    pub fn with_workspace(root: &Path) -> Self {
+        let mut b = Self::new();
+        let adn_file = root.join("adn").join("morphemes-and-composition.tsv");
+        if adn_file.exists() {
+            let _ = b.dict.adn.load_tsv(&adn_file);
+        }
+        let world_file = root.join("outsideworld").join("world-ontology.tsv");
+        if world_file.exists() {
+            let _ = b.load_outsideworld_tsv(&world_file);
+        }
+        b
+    }
+
+    pub fn load_outsideworld_tsv(&mut self, path: &Path) -> Result<usize, String> {
+        let content = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let mut loaded = 0usize;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            match cols.first().copied() {
+                Some("CONCEPT") if cols.len() >= 4 => {
+                    let pos = PartOfSpeech::from_str(cols[2]);
+                    let tags: Vec<&str> = cols[3].split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+                    self.dict.register_with_grounding(cols[1], pos, WordGrounding::Canonical, &tags);
+                    loaded += 1;
+                }
+                Some("REL") if cols.len() >= 4 => {
+                    let s = self.dict.register(cols[1], PartOfSpeech::Noun, &["outsideworld"]);
+                    let o = self.dict.register(cols[3], PartOfSpeech::Noun, &["outsideworld"]);
+                    self.dict.add_link(s, cols[2].trim(), o, 1.0);
+                    loaded += 1;
+                }
+                Some("ATTR") if cols.len() >= 4 => {
+                    let id = self.dict.register(cols[1], PartOfSpeech::Noun, &["outsideworld"]);
+                    let vals: Vec<&str> = cols[3].split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+                    self.dict.add_attr(id, cols[2].trim(), &vals);
+                    loaded += 1;
+                }
+                _ => {}
+            }
+        }
+        self.inner.record(
+            "outsideworld_loaded",
+            1.0,
+            format!("loaded {loaded} canonical entries from {}", path.display()),
+        );
+        Ok(loaded)
     }
 
     pub fn ingest_file(&mut self, path: &Path) -> Result<IngestOutcome, String> {
@@ -845,13 +1449,10 @@ impl EuglenaBrain {
         if let FileInterpreter::UnsupportedBinary { ref mime } = interp {
             return Ok(IngestOutcome::SkippedBinary(mime.clone()));
         }
-
         let content = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         self.ingest_content(&path.to_string_lossy(), interp, &content)
     }
 
-    /// Ingest content with strict deduplication: identical SHA-256 stores zero new data;
-    /// updated files store ONLY `FileDelta` (clause diff, edge diff, vector delta).
     pub fn ingest_content(
         &mut self,
         key: &str,
@@ -865,8 +1466,8 @@ impl EuglenaBrain {
             }
         }
 
-        let parsed = parse_text_into_clauses(&mut self.dict, content);
-        let new_blob = SemanticBlobVector::from_clauses(&parsed);
+        let parsed = parse_text_into_clauses(&mut self.dict, &mut self.inner, Some(self.resolver.as_ref()), content);
+        let new_blob = SemanticBlobVector::from_clauses(&parsed, &self.dict);
         let new_graph = ConceptGraph::from_clauses(&parsed);
         let new_clauses: Vec<String> = parsed.iter().map(|c| c.raw.clone()).collect();
         let ts_ms = now_ms();
@@ -904,6 +1505,12 @@ impl EuglenaBrain {
             prev.graph = new_graph;
             prev.interpreter = interp;
 
+            self.inner.record(
+                "file_delta",
+                0.95,
+                format!("{key} rev={rev} (+{added_c}, -{rem_c} clauses, {d_cnt} concept deltas)"),
+            );
+
             return Ok(IngestOutcome::DeltaStored {
                 revision: rev,
                 added_clauses: added_c,
@@ -938,6 +1545,11 @@ impl EuglenaBrain {
                 deltas: vec![initial_delta],
             },
         );
+        self.inner.record(
+            "file_ingested",
+            0.95,
+            format!("{key} concepts={concept_count} edges={edge_count}"),
+        );
 
         Ok(IngestOutcome::Added {
             revision: 1,
@@ -946,7 +1558,6 @@ impl EuglenaBrain {
         })
     }
 
-    /// Check whether two files share semantic meaning (`cosine_similarity + graph_jaccard`).
     pub fn compare_meaning(&self, path_a: &str, path_b: &str) -> Option<(f32, f32, bool)> {
         let a = self.files.get(path_a)?;
         let b = self.files.get(path_b)?;
@@ -956,13 +1567,12 @@ impl EuglenaBrain {
         Some((vec_sim, graph_sim, combined >= 0.65))
     }
 
-    /// Answer a question using Semantic Blob similarity + Concept Graph overlap, including diff queries.
     pub fn answer(&mut self, question: &str) -> String {
         if self.files.is_empty() {
             return "No files ingested yet.".to_string();
         }
-        let q_clauses = parse_text_into_clauses(&mut self.dict, question);
-        let q_blob = SemanticBlobVector::from_clauses(&q_clauses);
+        let q_clauses = parse_text_into_clauses(&mut self.dict, &mut self.inner, None, question);
+        let q_blob = SemanticBlobVector::from_clauses(&q_clauses, &self.dict);
         let q_graph = ConceptGraph::from_clauses(&q_clauses);
         let q_lower = question.to_ascii_lowercase();
         let asking_diff = q_lower.contains("changed") || q_lower.contains("diff");
@@ -998,12 +1608,11 @@ impl EuglenaBrain {
             }
         }
 
-        // Find best matching clause inside top file
         let mut best_clause = best_file.latest_clauses.first().cloned().unwrap_or_default();
         let mut best_clause_score = -1.0f32;
         for cl in &best_file.latest_clauses {
-            let parsed = parse_text_into_clauses(&mut self.dict, cl);
-            let b = SemanticBlobVector::from_clauses(&parsed);
+            let parsed = parse_text_into_clauses(&mut self.dict, &mut self.inner, None, cl);
+            let b = SemanticBlobVector::from_clauses(&parsed, &self.dict);
             let s = q_blob.cosine(&b);
             if s > best_clause_score {
                 best_clause_score = s;
@@ -1011,7 +1620,6 @@ impl EuglenaBrain {
             }
         }
 
-        // Gather relevant ontology relations
         let mut rel_notes = Vec::new();
         for &(s, r, o) in best_file.graph.edges.keys() {
             if q_blob.sparse.contains_key(&s) || q_blob.sparse.contains_key(&o) || q_blob.sparse.contains_key(&r) {
@@ -1031,11 +1639,19 @@ impl EuglenaBrain {
         )
     }
 
-    pub fn save_snapshot(&self, path: &Path) -> Result<(), String> {
+    pub fn save_snapshot(&self, state_path: &Path, innerworld_path: &Path) -> Result<(), String> {
         let mut out = String::new();
-        out.push_str("# euglena semantic state\n");
+        out.push_str("# euglena Vector+Graph Dictionary & Semantic State\n");
         for (id, e) in &self.dict.entries {
-            out.push_str(&format!("DICT\t{id}\t{:?}\t{}\t{}\n", e.pos, e.surface, e.ontology_tags.join(",")));
+            let tags: Vec<_> = e.ontology_tags.iter().cloned().collect();
+            out.push_str(&format!(
+                "DICT\t{id}\t{:?}\t{:?}\t{}\t{}\tlinks={}\n",
+                e.pos,
+                e.grounding,
+                e.surface,
+                tags.join(","),
+                e.links.len()
+            ));
         }
         for fk in self.files.values() {
             out.push_str(&format!(
@@ -1056,12 +1672,13 @@ impl EuglenaBrain {
                 out.push_str(&format!("EDGE\t{}\t{s}\t{r}\t{o}\t{cnt}\n", fk.path));
             }
         }
-        fs::write(path, out).map_err(|e| e.to_string())
+        fs::write(state_path, out).map_err(|e| e.to_string())?;
+        self.inner.save_tsv(innerworld_path)
     }
 }
 
 // ============================================================================
-// 5. Adaptive Sleep Watcher Loop + Helpers + CLI
+// 7. Adaptive Sleep Watcher Loop + Helpers + CLI
 // ============================================================================
 
 #[derive(Debug, Clone)]
@@ -1101,18 +1718,19 @@ impl AdaptiveSleeper {
     }
 }
 
-fn watch_folder(dir: &Path, state_file: &Path) -> Result<(), String> {
+fn watch_folder(dir: &Path, workspace_root: &Path) -> Result<(), String> {
     unsafe {
         signal(2, on_signal);
         signal(15, on_signal);
     }
-    let mut brain = EuglenaBrain::new();
+    let mut brain = EuglenaBrain::with_workspace(workspace_root);
     let mut watcher = InotifyWatcher::new(dir)?;
     let mut sleeper = AdaptiveSleeper::new(250, 30_000);
+    let state_file = workspace_root.join("innerworld").join("dictionary_state.tsv");
+    let thoughts_file = workspace_root.join("innerworld").join("thoughts.tsv");
 
-    // Initial scan
     scan_dir_into(&mut brain, dir);
-    let _ = brain.save_snapshot(state_file);
+    let _ = brain.save_snapshot(&state_file, &thoughts_file);
     println!(
         "[euglena] watching {} ({} initial files), sleep=[{}..{}ms]",
         dir.display(),
@@ -1139,7 +1757,7 @@ fn watch_folder(dir: &Path, state_file: &Path) -> Result<(), String> {
                 Err(e) => eprintln!("[euglena] error {}: {e}", p.display()),
             }
         }
-        let _ = brain.save_snapshot(state_file);
+        let _ = brain.save_snapshot(&state_file, &thoughts_file);
     }
     Ok(())
 }
@@ -1223,14 +1841,15 @@ fn main() {
     match args.get(1).map(|s| s.as_str()) {
         Some("watch") => {
             let dir = PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("."));
-            let state = PathBuf::from(args.get(3).map(|s| s.as_str()).unwrap_or("euglena_state.tsv"));
-            if let Err(e) = watch_folder(&dir, &state) {
+            let ws = PathBuf::from(args.get(3).map(|s| s.as_str()).unwrap_or("."));
+            if let Err(e) = watch_folder(&dir, &ws) {
                 eprintln!("euglena watch error: {e}");
                 process::exit(1);
             }
         }
         Some("compare") if args.len() >= 4 => {
-            let mut brain = EuglenaBrain::new();
+            let ws = PathBuf::from(args.get(4).map(|s| s.as_str()).unwrap_or("."));
+            let mut brain = EuglenaBrain::with_workspace(&ws);
             let p1 = PathBuf::from(&args[2]);
             let p2 = PathBuf::from(&args[3]);
             brain.ingest_file(&p1).unwrap();
@@ -1241,12 +1860,12 @@ fn main() {
         Some("ask") if args.len() >= 4 => {
             let dir = PathBuf::from(&args[2]);
             let q = args[3..].join(" ");
-            let mut brain = EuglenaBrain::new();
+            let mut brain = EuglenaBrain::with_workspace(&dir);
             scan_dir_into(&mut brain, &dir);
             println!("{}", brain.answer(&q));
         }
         _ => {
-            eprintln!("Usage:\n  euglena watch <dir> [state_file]\n  euglena compare <file_a> <file_b>\n  euglena ask <dir> <question>");
+            eprintln!("Usage:\n  euglena watch <dir> [workspace_root]\n  euglena compare <file_a> <file_b> [workspace_root]\n  euglena ask <dir> <question>");
             process::exit(1);
         }
     }
@@ -1274,24 +1893,81 @@ mod tests {
 
     #[test]
     fn tokenizes_multiword_expression_as_single_concept_and_ontology_attrs() {
-        let mut dict = ConceptDictionary::with_defaults();
+        let mut brain = EuglenaBrain::new();
         let clauses = parse_text_into_clauses(
-            &mut dict,
+            &mut brain.dict,
+            &mut brain.inner,
+            None,
             "Maria rel=\"aunt, sister\" creates artificial intelligence.",
         );
         assert_eq!(clauses.len(), 1);
         let c = &clauses[0];
-        let ai_id = dict.lookup_id("artificial intelligence").unwrap();
-        // Multi-word expression "artificial intelligence" collapsed into a single concept ID
+        let ai_id = brain.dict.lookup_id("artificial intelligence").unwrap();
         assert!(c.object_ids.contains(&ai_id));
-        assert!(dict.lookup_id("artificial").is_none());
+        assert!(brain.dict.lookup_id("artificial").is_none());
 
         let graph = ConceptGraph::from_clauses(&clauses);
-        let maria_id = dict.lookup_id("maria").unwrap();
+        let maria_id = brain.dict.lookup_id("maria").unwrap();
         let node = &graph.nodes[&maria_id];
         assert!(node.roles.contains(&ClauseRole::Subject));
         assert!(node.attrs["rel"].contains("aunt"));
         assert!(node.attrs["rel"].contains("sister"));
+        // Dictionary entry itself also stores the attached attributes & links
+        let dict_maria = brain.dict.get(maria_id).unwrap();
+        assert!(dict_maria.attrs["rel"].contains("aunt"));
+        assert!(!dict_maria.links.is_empty());
+    }
+
+    #[test]
+    fn composes_valid_tokens_and_rejects_invalid_combinations() {
+        let mut brain = EuglenaBrain::new();
+        let c1 = parse_text_into_clauses(&mut brain.dict, &mut brain.inner, None, "Pre conscience guides awareness.");
+        let c2 = parse_text_into_clauses(&mut brain.dict, &mut brain.inner, None, "Preconscience guides awareness.");
+
+        let id_split = brain.dict.lookup_id("preconscience").unwrap();
+        assert_eq!(c1[0].tokens[0].concept_id, id_split);
+        assert_eq!(c2[0].tokens[0].concept_id, id_split);
+        let entry = brain.dict.get(id_split).unwrap();
+        assert_eq!(entry.grounding, WordGrounding::Composed);
+        assert!(!entry.links.is_empty());
+        assert!(entry.meaning_vec.iter().map(|x| x * x).sum::<f32>() > 0.9);
+
+        // Blocked combination (`un between`, `pre table`) must not create `pretable` / `unbetween`
+        let _ = parse_text_into_clauses(&mut brain.dict, &mut brain.inner, None, "Un between pre table.");
+        assert!(brain.dict.lookup_id("unbetween").is_none());
+        assert!(brain.dict.lookup_id("pretable").is_none());
+        assert!(brain.inner.thoughts.iter().any(|t| t.kind == "adn_block"));
+    }
+
+    #[test]
+    fn infers_new_meaningful_word_and_quarantines_random_noise() {
+        let mut brain = EuglenaBrain::new();
+        let clauses = parse_text_into_clauses(
+            &mut brain.dict,
+            &mut brain.inner,
+            None,
+            "Myoblast connects zxqkv9.",
+        );
+        let myo_id = brain.dict.lookup_id("myoblast").unwrap();
+        let noise_id = brain.dict.lookup_id("zxqkv9").unwrap();
+
+        assert_eq!(brain.dict.get(myo_id).unwrap().grounding, WordGrounding::InferredContext);
+        assert_eq!(brain.dict.get(noise_id).unwrap().grounding, WordGrounding::UnresolvedNoise);
+        assert!(brain.inner.tentative_concepts.contains(&myo_id));
+        assert!(brain.inner.quarantined_noise.contains(&noise_id));
+        assert_eq!(clauses[0].subject_ids[0], myo_id);
+    }
+
+    #[test]
+    fn loads_outsideworld_and_keeps_innerworld_separate() {
+        let root = Path::new(".");
+        let brain = EuglenaBrain::with_workspace(root);
+        let fire_id = brain.dict.lookup_id("fire").unwrap();
+        let fire_entry = brain.dict.get(fire_id).unwrap();
+        assert_eq!(fire_entry.grounding, WordGrounding::Canonical);
+        assert!(!fire_entry.links.is_empty());
+        assert!(fire_entry.attrs["hazard"].contains("burn"));
+        assert!(brain.inner.thoughts.iter().any(|t| t.kind == "outsideworld_loaded"));
     }
 
     #[test]
@@ -1306,7 +1982,6 @@ mod tests {
             .unwrap();
         assert!(matches!(r1, IngestOutcome::Added { revision: 1, .. }));
 
-        // Exact same file added twice -> no redundant storage
         let r2 = brain
             .ingest_content(
                 "notes.md",
@@ -1316,7 +1991,6 @@ mod tests {
             .unwrap();
         assert_eq!(r2, IngestOutcome::UnchangedDuplicate);
 
-        // Updated file -> stores ONLY delta
         let r3 = brain
             .ingest_content(
                 "notes.md",

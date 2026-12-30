@@ -1,0 +1,54 @@
+# Real-life world concepts & relations (tab-separated)
+# CONCEPT	<surface>	<POS>	<domain_tags>
+# REL	<subject>	<relation>	<object>
+# ATTR	<concept>	<key>	<comma_separated_values>
+
+# Sensory & Physical Reality
+CONCEPT	light	Noun	physics,sensory,visual
+CONCEPT	sound	Noun	physics,sensory,audio
+CONCEPT	heat	Noun	physics,sensory,tactile
+CONCEPT	fire	Noun	physics,hazard,energy
+CONCEPT	water	Noun	physics,matter,nutritive
+CONCEPT	food	Noun	biology,nutritive,survival
+CONCEPT	stone	Noun	physics,matter,solid
+CONCEPT	pain	Noun	biology,nociception,alert
+CONCEPT	gravity	Noun	physics,force,equilibrium
+CONCEPT	danger	Noun	survival,risk
+CONCEPT	safety	Noun	survival,homeostasis
+
+# Biological, Cognitive & Social Kinship
+CONCEPT	human	Noun	biology,agent,social
+CONCEPT	organism	Noun	biology,life
+CONCEPT	person	Noun	social,agent
+CONCEPT	family	Noun	social,kinship,group
+CONCEPT	mother	Noun	social,kinship,human
+CONCEPT	sister	Noun	social,kinship,human
+CONCEPT	aunt	Noun	social,kinship,human
+CONCEPT	conscience	Noun	psychology,awareness,morals
+CONCEPT	perception	Noun	psychology,cognition
+CONCEPT	sensation	Noun	psychology,sensory
+CONCEPT	language	Noun	cognition,social,communication
+
+# Artifacts & Digital Workspace
+CONCEPT	computer	Noun	artifact,hardware
+CONCEPT	file	Noun	artifact,digital,data
+CONCEPT	folder	Noun	artifact,digital,container
+CONCEPT	table	Noun	artifact,physical,furniture
+
+# Grounded Causal & Taxonomic Relations
+REL	fire	causes	heat
+REL	fire	causes	pain
+REL	water	extinguishes	fire
+REL	food	nourishes	organism
+REL	pain	signals	danger
+REL	sensation	leads to	perception
+REL	perception	leads to	conscience
+REL	human	is a	organism
+REL	aunt	belongs to	family
+REL	sister	belongs to	family
+REL	file	belongs to	folder
+
+# Multi-value Ontological Attributes
+ATTR	fire	hazard	burn,smoke
+ATTR	water	state	liquid,cooling
+ATTR	pain	adaptability	high_priority_interrupt

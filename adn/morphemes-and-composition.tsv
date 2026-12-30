@@ -1,0 +1,34 @@
+# euglena ADN morpheme & composition rules (tab-separated)
+# PREFIX	<surface>	<semantic_tag>	<allowed_stem_pos>
+# SUFFIX	<surface>	<target_pos>	<allowed_stem_pos>
+# COMPOSE_VALID	<left>	<right>	<combined>	<pos>	<ontology_tags>
+# COMPOSE_BLOCK	<left>	<right>	<reason>
+
+PREFIX	pre	temporal_before	Noun,Verb,Adjective
+PREFIX	un	negation	Adjective,Verb
+PREFIX	re	repetition	Verb,Noun
+PREFIX	dis	reversal	Verb,Adjective
+PREFIX	sub	hierarchy_below	Noun,Adjective
+PREFIX	anti	opposition	Noun,Adjective
+PREFIX	non	exclusion	Noun,Adjective
+PREFIX	meta	self_reference	Noun,Adjective
+PREFIX	self	reflexive_agent	Noun,Adjective
+
+SUFFIX	ness	Noun	Adjective
+SUFFIX	tion	Noun	Verb
+SUFFIX	ment	Noun	Verb
+SUFFIX	able	Adjective	Verb,Noun
+SUFFIX	less	Adjective	Noun
+SUFFIX	ful	Adjective	Noun
+SUFFIX	ly	Adverb	Adjective
+SUFFIX	ize	Verb	Noun,Adjective
+
+COMPOSE_VALID	pre	conscience	preconscience	Noun	cognition,proto_awareness,temporal_before
+COMPOSE_VALID	self	aware	selfaware	Adjective	consciousness,metacognition
+COMPOSE_VALID	self	correction	selfcorrection	Noun	feedback,adaptation
+COMPOSE_VALID	meta	cognition	metacognition	Noun	reflection,consciousness
+COMPOSE_VALID	un	known	unknown	Adjective	novelty,epistemic_limit
+
+COMPOSE_BLOCK	un	between	invalid_non_gradable_preposition
+COMPOSE_BLOCK	pre	table	no_temporal_process_semantics
+COMPOSE_BLOCK	re	stone	non_actionable_material_noun
