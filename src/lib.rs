@@ -3,6 +3,7 @@
 pub mod adn;
 pub mod brain;
 pub mod codec;
+pub mod graph_export;
 pub mod math_model;
 pub mod persistence;
 pub mod sensor;

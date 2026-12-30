@@ -10,6 +10,8 @@ pub mod adn;
 pub mod brain;
 #[path = "src/codec.rs"]
 pub mod codec;
+#[path = "src/graph_export.rs"]
+pub mod graph_export;
 #[path = "src/math_model.rs"]
 pub mod math_model;
 #[path = "src/persistence.rs"]

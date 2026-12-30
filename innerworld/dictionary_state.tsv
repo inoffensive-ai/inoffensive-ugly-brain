@@ -1,0 +1,141 @@
+# FORMAT euglena_math_state v3
+# FORMAT euglena_state v2
+DICT	38101089811964164	Verb	Canonical	leads to	freq=3
+DICT	519714579921728625	Noun	Canonical	heat	freq=2
+DICT	588667990918762755	Verb	Canonical	watches	freq=1
+DICT	866902519047198488	Noun	Canonical	stone	freq=2
+DICT	881718447309427232	Noun	Canonical	human	freq=2
+DICT	998699560239601537	Verb	Canonical	wakes	freq=1
+DICT	1034516637642078735	Noun	Canonical	pain	freq=4
+DICT	1100255546663846312	Noun	Canonical	natural correction	freq=1
+DICT	1162726894936652771	Verb	Canonical	maximizes	freq=1
+DICT	1184370148806934595	Verb	Canonical	define	freq=1
+DICT	1201204718440465854	Verb	Canonical	learn	freq=1
+DICT	1244765598786646665	Conjunction	Canonical	while	freq=1
+DICT	1263516823962335697	Noun	Canonical	knowledge graph	freq=1
+DICT	1318567160359706322	Noun	Canonical	burn	freq=1
+DICT	1377778494169957472	Noun	Canonical	mother	freq=1
+DICT	1507905385354761107	Verb	Canonical	watch	freq=1
+DICT	1600905259836663773	Noun	Canonical	table	freq=2
+DICT	1934049016786802619	Noun	Canonical	family	freq=3
+DICT	1988332427687260873	Verb	Canonical	store	freq=1
+DICT	2637386717283783056	Verb	Canonical	defines	freq=1
+DICT	2956227787861680468	Adjective	Canonical	aware	freq=1
+DICT	3085844741543325580	Preposition	Canonical	with	freq=1
+DICT	3259997203005486529	Verb	Canonical	contains	freq=1
+DICT	3394066127609488832	Verb	Canonical	causes	freq=3
+DICT	3400215434489983360	Verb	Canonical	depends on	freq=1
+DICT	3804815988065404387	Noun	Canonical	food	freq=2
+DICT	3846749669027152884	Conjunction	Canonical	when	freq=1
+DICT	3885704794561325804	Prefix	Canonical	anti	freq=1
+DICT	3893445493427024352	Relation	Canonical	nourishes	freq=1
+DICT	3997396371585278997	Verb	Canonical	belongs to	freq=4
+DICT	4000258548030582385	Verb	Canonical	minimizes	freq=1
+DICT	4180956849577532736	Conjunction	Canonical	because	freq=1
+DICT	4305113513132611868	Preposition	Canonical	from	freq=1
+DICT	4353393769131514403	Noun	Canonical	liquid	freq=1
+DICT	4433161115842772713	Prefix	Canonical	meta	freq=1
+DICT	4590038374308841641	Noun	Canonical	conscience	freq=3
+DICT	4693291275605379868	Noun	Canonical	smoke	freq=1
+DICT	4978616045024541051	Noun	Canonical	sister	freq=2
+DICT	5383226351802190099	Pronoun	Canonical	we	freq=1
+DICT	5388876742058431078	Pronoun	Canonical	it	freq=1
+DICT	5389999343430645284	Pronoun	Canonical	he	freq=1
+DICT	5487856875054834234	Pronoun	Canonical	you	freq=1
+DICT	5881444957077206390	Pronoun	Canonical	i	freq=1
+DICT	6447186325562684779	Preposition	Canonical	for	freq=1
+DICT	6640771699936766048	Verb	Canonical	has	freq=1
+DICT	6640796988704214901	Verb	Canonical	had	freq=1
+DICT	7135216773348820045	Verb	Canonical	creates	freq=1
+DICT	7480128983515569109	Verb	Canonical	was	freq=1
+DICT	7497071265360452288	Verb	Canonical	is	freq=1
+DICT	7501219985294560237	Relation	Canonical	signals	freq=1
+DICT	7669459722238878965	Noun	Canonical	file	freq=2
+DICT	7686607705589051671	Noun	Canonical	fire	freq=5
+DICT	8242012614301347989	Conjunction	Canonical	and	freq=1
+DICT	8487240543112094469	Prefix	Canonical	pre	freq=1
+DICT	8509866265080529638	Preposition	Canonical	into	freq=1
+DICT	8517668239394861459	Noun	Canonical	organism	freq=3
+DICT	8674166658855775338	Noun	Canonical	sound	freq=1
+DICT	8777401109813987027	Conjunction	Canonical	but	freq=1
+DICT	9097313377623874391	Verb	Canonical	learns	freq=1
+DICT	9161089928445785455	Pronoun	Canonical	she	freq=1
+DICT	9835064077481796702	Noun	Canonical	semantic vector	freq=1
+DICT	9850579940616048636	Preposition	Canonical	between	freq=1
+DICT	9892171292802005086	Relation	Canonical	adaptability	freq=1
+DICT	9982317694078798784	Relation	Canonical	hazard	freq=1
+DICT	10084456112425515542	Noun	Canonical	person	freq=1
+DICT	10208311108736941882	Noun	Canonical	neural network	freq=1
+DICT	10322356236435345902	Prefix	Canonical	sub	freq=1
+DICT	10631588257730768735	Noun	Canonical	folder	freq=2
+DICT	10642063786792645134	Verb	Canonical	stores	freq=1
+DICT	10764640414953252339	Relation	Canonical	is a	freq=2
+DICT	10851220782459719373	Relation	Canonical	state	freq=1
+DICT	10885921354799145855	Prefix	Canonical	un	freq=1
+DICT	10890716325008827901	Prefix	Canonical	re	freq=1
+DICT	11336436081782405659	Verb	Canonical	sleep	freq=1
+DICT	11411209325368870250	Noun	Canonical	water	freq=3
+DICT	11734208821553398673	Pronoun	Canonical	who	freq=1
+DICT	12065873944174552081	Pronoun	Canonical	what	freq=1
+DICT	12148277121232320090	Verb	Canonical	are	freq=1
+DICT	12156580225828307439	Prefix	Canonical	non	freq=1
+DICT	12577968510064248663	Verb	Canonical	connects	freq=1
+DICT	12938989976926726344	Verb	Canonical	contain	freq=1
+DICT	13091738209661984624	Noun	Canonical	perception	freq=3
+DICT	13224184217653739742	Prefix	Canonical	self	freq=1
+DICT	13672868258563557436	Verb	Canonical	read	freq=1
+DICT	13857495143149320905	Verb	Canonical	represents	freq=1
+DICT	14626845658647052050	Noun	Canonical	computer	freq=1
+DICT	14698629218554760206	Verb	Canonical	have	freq=1
+DICT	14771589516354683457	Verb	Canonical	were	freq=1
+DICT	14910220084107918304	Verb	Canonical	represent	freq=1
+DICT	14985935152364514630	Relation	Canonical	derived_from	freq=1
+DICT	15050497119269794399	Noun	Canonical	operating system	freq=1
+DICT	15109921068134853054	Verb	Canonical	connect	freq=1
+DICT	15126256399734873661	Verb	Canonical	reads	freq=1
+DICT	15133730011890911189	Noun	Canonical	sensation	freq=2
+DICT	15311326539923915564	Verb	Canonical	writes	freq=1
+DICT	15579076665318497005	Noun	Canonical	language	freq=1
+DICT	15769550146400563136	Prefix	Canonical	dis	freq=1
+DICT	15820248157964309885	Noun	Canonical	safety	freq=1
+DICT	16060222014183702136	Noun	Canonical	high_priority_interrupt	freq=1
+DICT	16084560270665679083	Conjunction	Canonical	then	freq=1
+DICT	16263919230429564965	Noun	Canonical	light	freq=1
+DICT	16418132690967603410	Adjective	Canonical	self aware	freq=1
+DICT	16425732537197379256	Verb	Canonical	sleeps	freq=1
+DICT	16795213716591868395	Noun	Canonical	aunt	freq=2
+DICT	16796948188834814520	Noun	Canonical	danger	freq=2
+DICT	16923322957630087767	Verb	Canonical	write	freq=1
+DICT	17353453924951383944	Verb	Canonical	wake	freq=1
+DICT	17456642074724453533	Preposition	Canonical	to	freq=1
+DICT	17476656484888804641	Preposition	Canonical	at	freq=1
+DICT	17477486616167914721	Preposition	Canonical	by	freq=1
+DICT	17482248601028750437	Preposition	Canonical	of	freq=1
+DICT	17482257397121776125	Preposition	Canonical	on	freq=1
+DICT	17482261795168288969	Conjunction	Canonical	or	freq=1
+DICT	17484218925866126099	Conjunction	Canonical	if	freq=1
+DICT	17484227721959151787	Preposition	Canonical	in	freq=1
+DICT	17500856811162267548	Relation	Canonical	extinguishes	freq=1
+DICT	17616963698878467606	Noun	Canonical	artificial intelligence	freq=1
+DICT	17782682648741648636	Pronoun	Canonical	which	freq=1
+DICT	17851339334728114572	Verb	Canonical	create	freq=1
+DICT	18004354784314140218	Noun	Canonical	cooling	freq=1
+DICT	18086698686522106675	Verb	Canonical	cause	freq=1
+DICT	18332471303575749893	Pronoun	Canonical	they	freq=1
+DICT	18379823311775797507	Noun	Canonical	gravity	freq=1
+DICT_LINK	881718447309427232	is a	8517668239394861459	1.000
+DICT_LINK	1034516637642078735	signals	16796948188834814520	1.000
+DICT_LINK	1034516637642078735	adaptability	16060222014183702136	0.950
+DICT_LINK	3804815988065404387	nourishes	8517668239394861459	1.000
+DICT_LINK	4978616045024541051	belongs to	1934049016786802619	1.000
+DICT_LINK	7669459722238878965	belongs to	10631588257730768735	1.000
+DICT_LINK	7686607705589051671	causes	519714579921728625	1.000
+DICT_LINK	7686607705589051671	causes	1034516637642078735	1.000
+DICT_LINK	7686607705589051671	hazard	1318567160359706322	0.950
+DICT_LINK	7686607705589051671	hazard	4693291275605379868	0.950
+DICT_LINK	11411209325368870250	state	4353393769131514403	0.950
+DICT_LINK	11411209325368870250	state	18004354784314140218	0.950
+DICT_LINK	11411209325368870250	extinguishes	7686607705589051671	1.000
+DICT_LINK	13091738209661984624	leads to	4590038374308841641	1.000
+DICT_LINK	15133730011890911189	leads to	13091738209661984624	1.000
+DICT_LINK	16795213716591868395	belongs to	1934049016786802619	1.000

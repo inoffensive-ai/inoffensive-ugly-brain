@@ -9,6 +9,7 @@ use crate::codec::{
     extract_inline_attrs, infer_pos_fallback, is_stopword, lex_words, noise_probability, split_clauses,
     EncodedClause, EncodedToken, SurfaceCodec,
 };
+use crate::graph_export::StructuredGraphFiles;
 use crate::math_model::{
     ActorId, AffectPAD, ConceptId, HybridStateVector, InvertedConceptIndex, KnowledgeManifold,
     NumericConcept, PredictiveObserver, RelationId, SelfAgencyModel, TemperamentAndMorals, Vec64,
@@ -162,6 +163,7 @@ pub struct StateRenderBuffers {
     pub sentiments: String,
     pub interlocutors: String,
     pub staging: String,
+    pub graphs: StructuredGraphFiles,
 }
 
 impl StateRenderBuffers {
@@ -172,7 +174,8 @@ impl StateRenderBuffers {
         atomic_write(&iw.join("impressions.tsv"), self.impressions.as_bytes())?;
         atomic_write(&iw.join("sentiments.tsv"), self.sentiments.as_bytes())?;
         atomic_write(&iw.join("interlocutors.tsv"), self.interlocutors.as_bytes())?;
-        atomic_write(&iw.join("staging.tsv"), self.staging.as_bytes())
+        atomic_write(&iw.join("staging.tsv"), self.staging.as_bytes())?;
+        self.graphs.write_atomic(workspace_root)
     }
 
     /// Epoch-ordered off-lock flush: skips stale renders whose `epoch <= last_written_epoch`.
@@ -2069,6 +2072,7 @@ impl EuglenaBrain {
             ));
         }
 
+        let graphs = StructuredGraphFiles::render(&self.manifold, &self.staging, &self.files, &self.codec);
         StateRenderBuffers {
             epoch: self.state_epoch,
             dictionary_state: dict_out,
@@ -2077,6 +2081,7 @@ impl EuglenaBrain {
             sentiments: sent_out,
             interlocutors: act_out,
             staging: st_out,
+            graphs,
         }
     }
 
@@ -2392,6 +2397,27 @@ pub fn cli_main() {
                 }
             }
         }
+        Some("export-graphs") => {
+            let ws = PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("."));
+            let mut brain = EuglenaBrain::with_workspace(&ws);
+            let inbox = ws.join("sensors").join("inbox");
+            if inbox.exists() {
+                scan_dir_into(&mut brain, &inbox);
+            }
+            let _ = brain.run_self_analysis_cycle();
+            if let Err(e) = brain.save_all_state(&ws) {
+                eprintln!("euglena export-graphs error: {e}");
+                std::process::exit(1);
+            }
+            let gdir = ws.join("innerworld").join("graphs");
+            println!(
+                "exported structured graphs to {} (nodes={}, edges={}, files={})",
+                gdir.display(),
+                brain.manifold.concepts.len(),
+                brain.manifold.edges.len(),
+                brain.files.len()
+            );
+        }
         Some("export-sqlite") if args.len() >= 4 => {
             let ws = PathBuf::from(&args[2]);
             let db = PathBuf::from(&args[3]);
@@ -2442,7 +2468,7 @@ pub fn cli_main() {
             println!("{reply}");
         }
         _ => {
-            eprintln!("Usage:\n  euglena watch <dir> [workspace_root]\n  euglena interact [dir] [workspace_root] [--speaker <name>]\n  euglena tools <term> [workspace_root]\n  euglena export-sqlite <workspace_root> <db_path>\n  euglena compare <file_a> <file_b> [workspace_root]\n  euglena ask <dir> [--speaker <name>] [--workspace <root>] <question>");
+            eprintln!("Usage:\n  euglena watch <dir> [workspace_root]\n  euglena interact [dir] [workspace_root] [--speaker <name>]\n  euglena tools <term> [workspace_root]\n  euglena export-graphs [workspace_root]\n  euglena export-sqlite <workspace_root> <db_path>\n  euglena compare <file_a> <file_b> [workspace_root]\n  euglena ask <dir> [--speaker <name>] [--workspace <root>] <question>");
             std::process::exit(1);
         }
     }
@@ -2724,11 +2750,18 @@ mod tests {
 
         // 5. Carol corroborates `epigenetics` -> reply surfaces `promoted=[epigenetics]` + prior_memory from Alice
         let promo_reply = b2.ask_as("carol", "Does epigenetics guide awareness?", None);
-        assert!(
-            promo_reply.contains("promoted=[") && promo_reply.contains("epigenetics"),
-            "expected visible promotion: {promo_reply}"
-        );
+        assert!(promo_reply.contains("promoted=[") && promo_reply.contains("epigenetics"), "expected visible promotion: {promo_reply}");
         assert!(!promo_reply.contains("with=mallory") && !promo_reply.contains("speaker=mallory"));
+
+        b2.save_all_state(&ws).unwrap();
+        let gdir = ws.join("innerworld").join("graphs");
+        assert!(gdir.join("nodes.tsv").exists());
+        assert!(gdir.join("edges.tsv").exists());
+        assert!(gdir.join("file_subgraphs.tsv").exists());
+        assert!(gdir.join("graph.json").exists());
+        assert!(gdir.join("graph.dot").exists());
+        let json_txt = fs::read_to_string(gdir.join("graph.json")).unwrap();
+        assert!(json_txt.contains("\"format\": \"euglena_graph_v1\"") && json_txt.contains("stimuli.md"));
 
         let _ = fs::remove_dir_all(&ws);
     }
