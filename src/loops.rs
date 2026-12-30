@@ -749,6 +749,7 @@ pub struct EuglenaBrain {
     pub dirty_for_analysis: bool,
     pub state_epoch: u64,
     pub write_gate: Arc<Mutex<u64>>,
+    pub debug_write_gate: Arc<Mutex<u64>>,
 }
 
 impl Default for EuglenaBrain {
@@ -794,6 +795,7 @@ impl EuglenaBrain {
             dirty_for_analysis: false,
             state_epoch: 1,
             write_gate: Arc::new(Mutex::new(0)),
+            debug_write_gate: Arc::new(Mutex::new(0)),
         };
         b.seed_defaults();
         b
@@ -1891,13 +1893,11 @@ impl EuglenaBrain {
     pub fn promote_corroborated_staging(&mut self) -> Vec<String> {
         let ts = now_ms();
         let mut promoted_labels = Vec::new();
-        let doc_contains = |cid: ConceptId| -> bool { self.files.values().any(|fk| fk.blob.sparse.contains_key(&cid)) };
-
         let ready_concepts: Vec<(ConceptId, PartOfSpeech)> = self
             .staging
             .concepts
             .values()
-            .filter(|c| !c.promoted && c.noise_score < 0.50 && (c.speakers.len() >= 2 || doc_contains(c.concept_id)))
+            .filter(|c| !c.promoted && c.noise_score < 0.50 && c.speakers.len() >= 2)
             .map(|c| (c.concept_id, PartOfSpeech::from_index(c.pos.argmax())))
             .collect();
 
@@ -2061,12 +2061,39 @@ impl EuglenaBrain {
         if candidate_ids.is_empty() {
             candidate_ids = self.files.keys().copied().take(budget.max_candidates).collect();
         }
+        let n_docs = self.files.len() as f32;
+        let idf_cos = |a: &HybridStateVector, b: &HybridStateVector| -> f32 {
+            if n_docs <= 1.5 {
+                return a.cosine(b);
+            }
+            let mut dot = 0.0f32;
+            let mut na = 0.0f32;
+            let mut nb = 0.0f32;
+            for (&cid, &wa) in &a.sparse {
+                let df = self.index.doc_freq(cid) as f32;
+                let idf = (1.0 + ((n_docs - df + 0.5) / (df + 0.5)).max(0.01)).ln().max(0.25);
+                let wai = wa * idf;
+                na += wai * wai;
+                if let Some(&wb) = b.sparse.get(&cid) {
+                    dot += wai * (wb * idf);
+                }
+            }
+            for (&cid, &wb) in &b.sparse {
+                let df = self.index.doc_freq(cid) as f32;
+                let idf = (1.0 + ((n_docs - df + 0.5) / (df + 0.5)).max(0.01)).ln().max(0.25);
+                let wbi = wb * idf;
+                nb += wbi * wbi;
+            }
+            let sparse_idf = if na > 1e-8 && nb > 1e-8 { dot / (na.sqrt() * nb.sqrt()) } else { 0.0 };
+            let dense_cos = a.dense.cosine(&b.dense).max(0.0);
+            (0.80 * sparse_idf + 0.20 * dense_cos).clamp(0.0, 1.0)
+        };
         let mut ranked: Vec<(f32, u64)> = candidate_ids
             .iter()
             .filter_map(|&fid| self.files.get(&fid).map(|fk| {
-                let v = q_blob.cosine(&fk.blob);
+                let v = idf_cos(q_blob, &fk.blob);
                 let g = KnowledgeManifold::edge_jaccard(q_edges, &fk.edges_weight);
-                ((0.75 * v + 0.25 * g) * noise_hygiene, fid)
+                ((0.78 * v + 0.22 * g) * noise_hygiene, fid)
             }))
             .collect();
         ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -2306,6 +2333,7 @@ impl EuglenaBrain {
             }
         }
         self.interactions.push(rec);
+        self.enforce_retention_caps();
         self.state_epoch += 1;
         self.dirty_for_analysis = true;
         self.record_thought(thought_code::INTERACTION_STAGED, best_conf.max(0.30), speaker_norm, 0, promoted_labels.len() as f32, impulse.valence);
@@ -2383,24 +2411,22 @@ impl EuglenaBrain {
             insights += 2;
         }
 
+        let before_h: BTreeMap<ConceptId, Vec64> = self.manifold.concepts.iter().map(|(&id, c)| (id, c.h)).collect();
         let (pruned, reinforced) = self.manifold.consolidate_sleep(ts, 3_600_000.0, 0.05);
         let _settled = self.manifold.settle_psychic_vertices(2, 0.08);
         let (_dream_h, _dream_pruned, _dream_ops, dream_imp) = self.manifold.dream_consolidate(2, ts);
         self.regime = if self.intero.low_power() { RegimeCode::ThrottleGuard } else { RegimeCode::SleepOptimize };
-        self.record_host_telemetry(0, pruned, dream_imp);
+        self.record_manifold_delta_ring(&before_h, pruned, dream_imp);
+        self.enforce_retention_caps();
         self.record_thought(thought_code::REFLECTION_CYCLE, 0.90, 0, 0, self.observer.last_surprise, self.affect.valence);
         self.state_epoch += 1;
         self.dirty_for_analysis = false;
         insights + 1 + reinforced.min(1)
     }
 
-    /// Run offline sandboxed dream consolidation and record delta/audit metrics in binary rings.
-    pub fn run_dream_cycle(&mut self, epochs: usize) -> (usize, usize, usize, f32) {
-        let ts = now_ms();
-        let before_vecs: BTreeMap<ConceptId, Vec64> = self.manifold.concepts.iter().map(|(&id, c)| (id, c.h)).collect();
-        let res = self.manifold.dream_consolidate(epochs, ts);
+    fn record_manifold_delta_ring(&mut self, before_h: &BTreeMap<ConceptId, Vec64>, pruned_edges: usize, residual: f32) {
         let mut avg_delta = Vec64::zero();
-        for (&id, old_h) in &before_vecs {
+        for (&id, old_h) in before_h {
             if let Some(c) = self.manifold.concepts.get(&id) {
                 avg_delta.add_scaled(&c.h, 1.0);
                 avg_delta.add_scaled(old_h, -1.0);
@@ -2408,7 +2434,61 @@ impl EuglenaBrain {
         }
         avg_delta.normalize();
         self.vector_delta_ring.push(avg_delta.0);
-        self.record_host_telemetry(0, res.1, res.3);
+        self.record_host_telemetry(0, pruned_edges, residual);
+    }
+
+    pub fn enforce_retention_caps(&mut self) {
+        const MAX_STAGING_CONCEPTS: usize = 4096;
+        const MAX_STAGING_EDGES: usize = 8192;
+        const MAX_ACTORS: usize = 1024;
+
+        if self.staging.concepts.len() > MAX_STAGING_CONCEPTS {
+            let mut victims: Vec<(ConceptId, bool, usize, u128)> = self
+                .staging
+                .concepts
+                .iter()
+                .map(|(&id, c)| (id, c.promoted, c.mentions, c.last_ts_ms))
+                .collect();
+            victims.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
+            let drop_n = victims.len() - MAX_STAGING_CONCEPTS;
+            for (id, _, _, _) in victims.into_iter().take(drop_n) {
+                self.staging.concepts.remove(&id);
+            }
+        }
+        if self.staging.edges.len() > MAX_STAGING_EDGES {
+            let mut victims: Vec<((ConceptId, RelationId, ConceptId), bool, usize, u128)> = self
+                .staging
+                .edges
+                .iter()
+                .map(|(&k, e)| (k, e.promoted, e.mentions, e.last_ts_ms))
+                .collect();
+            victims.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
+            let drop_n = victims.len() - MAX_STAGING_EDGES;
+            for (k, _, _, _) in victims.into_iter().take(drop_n) {
+                self.staging.edges.remove(&k);
+            }
+        }
+        if self.actors.len() > MAX_ACTORS {
+            let mut victims: Vec<(ActorId, bool, u128)> = self
+                .actors
+                .iter()
+                .map(|(&id, p)| (id, p.quarantined, p.last_seen_ms))
+                .collect();
+            // Never evict quarantined actors first; drop oldest stale unquarantined profiles
+            victims.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)));
+            let drop_n = victims.len() - MAX_ACTORS;
+            for (id, _, _) in victims.into_iter().take(drop_n) {
+                self.actors.remove(&id);
+            }
+        }
+    }
+
+    /// Run offline sandboxed dream consolidation and record delta/audit metrics in binary rings.
+    pub fn run_dream_cycle(&mut self, epochs: usize) -> (usize, usize, usize, f32) {
+        let ts = now_ms();
+        let before_vecs: BTreeMap<ConceptId, Vec64> = self.manifold.concepts.iter().map(|(&id, c)| (id, c.h)).collect();
+        let res = self.manifold.dream_consolidate(epochs, ts);
+        self.record_manifold_delta_ring(&before_vecs, res.1, res.3);
         self.state_epoch += 1;
         res
     }
@@ -3007,8 +3087,18 @@ impl EuglenaBrain {
                 self.codec.intern_concept(&surf, pos_e);
                 self.codec.id_to_surface.insert(id, surf);
             }
-            let entry = self.manifold.concepts.entry(id).or_insert_with(|| NumericConcept::new(id, PosSimplex(pos_arr), grounding, prov, last_ts));
-            if entry.provenance != ProvenanceTag::Prior {
+            let existed_as_prior = self
+                .manifold
+                .concepts
+                .get(&id)
+                .map(|c| c.provenance == ProvenanceTag::Prior)
+                .unwrap_or(false);
+            let entry = self.manifold.concepts.entry(id).or_insert_with(|| {
+                let mut nc = NumericConcept::new(id, PosSimplex(pos_arr), grounding, prov, last_ts);
+                nc.frequency = freq;
+                nc
+            });
+            if !existed_as_prior {
                 entry.provenance = prov;
                 entry.grounding = grounding;
                 entry.confidence = confidence;
@@ -3019,9 +3109,9 @@ impl EuglenaBrain {
                 entry.lifecycle_axis = life;
                 entry.reciprocity = recip;
                 entry.deontic_mask = deont;
+                entry.frequency = entry.frequency.max(freq);
+                entry.last_ts_ms = entry.last_ts_ms.max(last_ts);
             }
-            entry.frequency = entry.frequency.max(freq);
-            entry.last_ts_ms = entry.last_ts_ms.max(last_ts);
             loaded += 1;
         }
 
@@ -3278,8 +3368,9 @@ impl EuglenaBrain {
         Ok(())
     }
 
-    /// Explicit opt-in debug export writing human-readable TSVs and `innerworld/graphs/` visualizations.
+    /// Explicit opt-in debug export writing epoch-ordered human-readable TSVs and `innerworld/graphs/` visualizations.
     pub fn save_debug_exports(&self, workspace_root: &Path) -> Result<(), String> {
-        self.render_all_state().write_atomic(workspace_root)
+        let _ = self.render_all_state().write_atomic_ordered(workspace_root, &self.debug_write_gate)?;
+        Ok(())
     }
 }

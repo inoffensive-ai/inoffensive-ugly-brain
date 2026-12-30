@@ -1123,4 +1123,61 @@ mod tests {
 
         let _ = fs::remove_dir_all(&ws);
     }
+
+    #[test]
+    fn delta_ring_populated_on_reflection_idf_beats_prior_bleed_and_staging_guards() {
+        let ws = PathBuf::from("/tmp/euglena_auditor_fixes");
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("sensors/inbox")).unwrap();
+
+        let mut brain = EuglenaBrain::new();
+        // 1. Both files share canonical priors (life, effort, sleep, harm, conscience), while 05_ethics has sharp ethics terms
+        brain.ingest_content(
+            "04_mortality.md",
+            FileInterpreter::KnownRagText { format: "md".into() },
+            "Sleep consolidates memory and reduces fatigue. Life cycles between active effort and sleep. Wrong harm confuses sleep.",
+        ).unwrap();
+        brain.ingest_content(
+            "05_ethics.md",
+            FileInterpreter::KnownRagText { format: "md".into() },
+            "Ethics principle honesty constrains wrong harm. Conscience prevents wrong deception.",
+        ).unwrap();
+
+        let ans = brain.ask_as("user", "What principles guide ethics and prevent wrong harm?", None);
+        assert!(ans.contains("05_ethics.md"), "IDF ranking should beat shared-prior bleed: got {ans}");
+
+        // 2. Reflection populates vector_delta_ring directly without needing explicit run_dream_cycle
+        brain.run_self_analysis_cycle();
+        assert!(brain.vector_delta_ring.count >= 1 && brain.vector_delta_ring.latest().is_some());
+
+        // 3. Single speaker introducing unknown staged term cannot promote on corpus overlap alone; needs >= 2 speakers
+        brain.ask_as("alice", "What does xenonflux regulate?", None);
+        let xenon_id = canonical_concept_id("xenonflux", PartOfSpeech::Noun);
+        assert!(brain.staging.concepts.contains_key(&xenon_id));
+        assert!(!brain.staging.concepts[&xenon_id].promoted);
+        brain.promote_corroborated_staging();
+        assert!(!brain.staging.concepts[&xenon_id].promoted, "single speaker must not promote without 2nd speaker");
+        brain.ask_as("carol", "Does xenonflux connect sensors?", None);
+        assert!(brain.staging.concepts[&xenon_id].promoted, "2nd clean speaker promotes cleanly");
+
+        // 4. Cold binary load preserves Prior concept frequency & last_ts_ms unchanged, and debug_write_gate prevents stale overwrite
+        let fire_id = canonical_concept_id("fire", PartOfSpeech::Noun);
+        brain.register_concept_numeric("fire", PartOfSpeech::Noun, GROUND_CANONICAL, 10);
+        let before_freq = brain.manifold.concepts[&fire_id].frequency;
+        let before_ts = brain.manifold.concepts[&fire_id].last_ts_ms;
+        brain.save_all_state(&ws).unwrap();
+        let mut hydrated = EuglenaBrain::with_workspace(&ws);
+        assert_eq!(hydrated.manifold.concepts[&fire_id].frequency, before_freq);
+        assert_eq!(hydrated.manifold.concepts[&fire_id].last_ts_ms, before_ts);
+
+        hydrated.state_epoch = 10;
+        hydrated.save_debug_exports(&ws).unwrap();
+        let gate_val = *hydrated.debug_write_gate.lock().unwrap();
+        assert_eq!(gate_val, 10);
+        hydrated.state_epoch = 5;
+        hydrated.save_debug_exports(&ws).unwrap();
+        assert_eq!(*hydrated.debug_write_gate.lock().unwrap(), 10, "stale debug epoch must be skipped");
+
+        let _ = fs::remove_dir_all(&ws);
+    }
 }

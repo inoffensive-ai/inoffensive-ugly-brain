@@ -1581,6 +1581,10 @@ impl InvertedConceptIndex {
     pub fn candidates(&self, query: &BTreeMap<ConceptId, f32>, top_k: usize) -> Vec<(u64, f32)> {
         self.map_reduce_candidates(query, top_k)
     }
+
+    pub fn doc_freq(&self, cid: ConceptId) -> usize {
+        self.postings.get(&cid).map(BTreeMap::len).unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
