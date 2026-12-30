@@ -1,0 +1,2213 @@
+//! Closed-loop mathematical cognitive core (`EuglenaBrain`) integrating:
+//! - Pure numeric concept/relation manifold + TransE operators + asymmetric forgetting (`math_model`)
+//! - Predictive coding error, PAD affect, temperament/moral veto, and effort efficiency
+//! - Outer language <-> ID codec (`codec`), DNA morpheme algebra (`adn`), quarantined `staging`,
+//!   crash-safe atomic persistence (`persistence`), `inotify` sensors (`sensor`), and workspace tools (`tools`).
+
+use crate::adn::{canonical_id, normalize_surface, AdnRules, PartOfSpeech};
+use crate::codec::{
+    extract_inline_attrs, infer_pos_fallback, is_stopword, lex_words, noise_probability, split_clauses,
+    EncodedClause, EncodedToken, SurfaceCodec,
+};
+use crate::math_model::{
+    ActorId, AffectPAD, ConceptId, HybridStateVector, InvertedConceptIndex, KnowledgeManifold,
+    NumericConcept, PredictiveObserver, RelationId, TemperamentAndMorals, Vec64,
+};
+use crate::persistence::{append_line_sync, atomic_write, now_ms, sanitize_tsv_field, sha256_hex};
+use crate::sensor::{install_signal_handlers, is_ignored_path, AdaptiveSleeper, InotifyWatcher, STOP_REQUESTED};
+use crate::staging::{ActorProfile, StagingMemory};
+use crate::tools::{FileInterpreter, FileMimeTool, ToolRegistry};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLock};
+use std::thread;
+use std::time::Duration;
+
+/// Epistemic grounding scalars.
+pub const GROUND_CANONICAL: f32 = 1.0;
+pub const GROUND_COMPOSED: f32 = 0.85;
+pub const GROUND_INFERRED: f32 = 0.55;
+pub const GROUND_NOISE: f32 = 0.05;
+
+/// Numeric kind codes for internal mathematical thought events (decoded only at TSV boundary).
+pub mod thought_code {
+    pub const ADN_COMPOSE: u16 = 1;
+    pub const ADN_BLOCK: u16 = 2;
+    pub const UNKNOWN_INFERRED: u16 = 3;
+    pub const NOISE_QUARANTINE: u16 = 4;
+    pub const WORLD_LOADED: u16 = 5;
+    pub const FILE_ADDED: u16 = 6;
+    pub const FILE_DELTA: u16 = 7;
+    pub const INTERACTION_STAGED: u16 = 8;
+    pub const STAGING_PROMOTED: u16 = 9;
+    pub const ACTOR_QUARANTINED: u16 = 10;
+    pub const ACTOR_ROLLED_BACK: u16 = 11;
+    pub const SEMANTIC_HARMONY: u16 = 12;
+    pub const SEMANTIC_DIVERGENCE: u16 = 13;
+    pub const REFLECTION_CYCLE: u16 = 14;
+    pub const SNAPSHOT_LOADED: u16 = 15;
+    pub const TOOL_OBSERVATION: u16 = 16;
+
+    pub fn label(code: u16) -> &'static str {
+        match code {
+            ADN_COMPOSE => "adn_compose",
+            ADN_BLOCK => "adn_block",
+            UNKNOWN_INFERRED => "unknown_word_inferred",
+            NOISE_QUARANTINE => "noise_quarantine",
+            WORLD_LOADED => "outsideworld_loaded",
+            FILE_ADDED => "file_ingested",
+            FILE_DELTA => "file_delta",
+            INTERACTION_STAGED => "interaction_staged",
+            STAGING_PROMOTED => "staging_promoted",
+            ACTOR_QUARANTINED => "actor_quarantined",
+            ACTOR_ROLLED_BACK => "actor_rolled_back",
+            SEMANTIC_HARMONY => "semantic_harmony",
+            SEMANTIC_DIVERGENCE => "semantic_divergence",
+            REFLECTION_CYCLE => "self_analysis_cycle",
+            SNAPSHOT_LOADED => "snapshot_loaded",
+            TOOL_OBSERVATION => "tool_observation",
+            _ => "event",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ThoughtMetric {
+    pub ts_ms: u128,
+    pub kind_code: u16,
+    pub confidence: f32,
+    pub target_id: u64,
+    pub aux_id: u64,
+    pub metric_a: f32,
+    pub metric_b: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImpressionMetric {
+    pub ts_ms: u128,
+    pub target_id: u64,
+    pub is_actor: bool,
+    pub concept_count: usize,
+    pub edge_count: usize,
+    pub surprise: f32,
+    pub density: f32,
+    pub hub_ids: Vec<ConceptId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileDelta {
+    pub revision: u32,
+    pub ts_ms: u128,
+    pub sha256: String,
+    pub added_clauses: Vec<String>,
+    pub removed_clauses: Vec<String>,
+    pub added_edges: Vec<(ConceptId, RelationId, ConceptId)>,
+    pub removed_edges: Vec<(ConceptId, RelationId, ConceptId)>,
+    pub vector_delta: BTreeMap<ConceptId, f32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileKnowledge {
+    pub file_id: u64,
+    pub path: String,
+    pub interpreter: FileInterpreter,
+    pub latest_sha256: String,
+    pub latest_clauses: Vec<String>,
+    pub encoded_clauses: Vec<EncodedClause>,
+    pub blob: HybridStateVector,
+    pub edges_weight: BTreeMap<(ConceptId, RelationId, ConceptId), f32>,
+    pub deltas: Vec<FileDelta>,
+    pub surprise: f32,
+    pub efficiency: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngestOutcome {
+    Added { revision: u32, concepts: usize, edges: usize },
+    DeltaStored { revision: u32, added_clauses: usize, removed_clauses: usize, delta_concepts: usize },
+    UnchangedDuplicate,
+    SkippedBinary(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct InteractionRecord {
+    pub ts_ms: u128,
+    pub actor_id: ActorId,
+    pub question: String,
+    pub answer: String,
+    pub concept_ids: Vec<ConceptId>,
+    pub query_blob: HybridStateVector,
+    pub score: f32,
+}
+
+/// Pre-rendered TSV buffers so heavy `atomic_write` (`fsync` + `rename`) always runs outside locks.
+#[derive(Debug, Clone)]
+pub struct StateRenderBuffers {
+    pub dictionary_state: String,
+    pub thoughts: String,
+    pub impressions: String,
+    pub sentiments: String,
+    pub interlocutors: String,
+    pub staging: String,
+}
+
+impl StateRenderBuffers {
+    pub fn write_atomic(&self, workspace_root: &Path) -> Result<(), String> {
+        let iw = workspace_root.join("innerworld");
+        atomic_write(&iw.join("dictionary_state.tsv"), self.dictionary_state.as_bytes())?;
+        atomic_write(&iw.join("thoughts.tsv"), self.thoughts.as_bytes())?;
+        atomic_write(&iw.join("impressions.tsv"), self.impressions.as_bytes())?;
+        atomic_write(&iw.join("sentiments.tsv"), self.sentiments.as_bytes())?;
+        atomic_write(&iw.join("interlocutors.tsv"), self.interlocutors.as_bytes())?;
+        atomic_write(&iw.join("staging.tsv"), self.staging.as_bytes())
+    }
+}
+
+pub struct EuglenaBrain {
+    pub codec: SurfaceCodec,
+    pub adn: AdnRules,
+    pub manifold: KnowledgeManifold,
+    pub index: InvertedConceptIndex,
+    pub observer: PredictiveObserver,
+    pub affect: AffectPAD,
+    pub morals: TemperamentAndMorals,
+    pub staging: StagingMemory,
+    pub actors: BTreeMap<ActorId, ActorProfile>,
+    pub target_sentiments: BTreeMap<u64, AffectPAD>,
+    pub target_impressions: BTreeMap<u64, ImpressionMetric>,
+    pub thoughts: Vec<ThoughtMetric>,
+    pub quarantined_noise: BTreeSet<ConceptId>,
+    pub tentative_concepts: BTreeSet<ConceptId>,
+    pub files: BTreeMap<u64, FileKnowledge>,
+    pub path_to_file_id: BTreeMap<String, u64>,
+    pub interactions: Vec<InteractionRecord>,
+    pub known_rag_exts: BTreeSet<String>,
+    pub tools: ToolRegistry,
+    pub dirty_for_analysis: bool,
+}
+
+impl EuglenaBrain {
+    pub fn new() -> Self {
+        let mut b = Self {
+            codec: SurfaceCodec::new(),
+            adn: AdnRules::defaults(),
+            manifold: KnowledgeManifold::default(),
+            index: InvertedConceptIndex::default(),
+            observer: PredictiveObserver::default(),
+            affect: AffectPAD::default(),
+            morals: TemperamentAndMorals::default(),
+            staging: StagingMemory::default(),
+            actors: BTreeMap::new(),
+            target_sentiments: BTreeMap::new(),
+            target_impressions: BTreeMap::new(),
+            thoughts: Vec::new(),
+            quarantined_noise: BTreeSet::new(),
+            tentative_concepts: BTreeSet::new(),
+            files: BTreeMap::new(),
+            path_to_file_id: BTreeMap::new(),
+            interactions: Vec::new(),
+            known_rag_exts: ["txt", "md", "rs", "toml", "json", "csv", "py", "c", "h", "log"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            tools: ToolRegistry::default(),
+            dirty_for_analysis: false,
+        };
+        b.seed_defaults();
+        b
+    }
+
+    /// Initialize brain from workspace (`adn/`, `innerworld/`, authoritative `outsideworld/`, `interactions/`, and workspace `tools`).
+    pub fn with_workspace(root: &Path) -> Self {
+        let mut b = Self::new();
+        b.tools = ToolRegistry::discover(root);
+        let adn_file = root.join("adn").join("morphemes-and-composition.tsv");
+        if adn_file.exists() {
+            if let Ok(words) = b.adn.load_tsv(&adn_file) {
+                for w in words {
+                    b.codec.intern_concept(&w, PartOfSpeech::Unknown);
+                }
+            }
+        }
+        let state_file = root.join("innerworld").join("dictionary_state.tsv");
+        if state_file.exists() {
+            let _ = b.load_snapshot(&state_file);
+        }
+        let world_file = root.join("outsideworld").join("world-ontology.tsv");
+        if world_file.exists() {
+            let _ = b.load_outsideworld_tsv(&world_file);
+        }
+        let staging_file = root.join("innerworld").join("staging.tsv");
+        if staging_file.exists() {
+            let _ = b.load_staging_tsv(&staging_file);
+        }
+        let inter_file = root.join("interactions").join("interactions.tsv");
+        if inter_file.exists() {
+            let _ = b.load_interactions_tsv(&inter_file);
+        }
+        b
+    }
+
+    fn seed_defaults(&mut self) {
+        let ts = now_ms();
+        let prefixes: Vec<String> = self.adn.prefixes.keys().cloned().collect();
+        for p in prefixes {
+            self.register_concept_numeric(&p, PartOfSpeech::Prefix, GROUND_CANONICAL, ts);
+        }
+        for (phrase, pos) in [
+            ("operating system", PartOfSpeech::Noun),
+            ("artificial intelligence", PartOfSpeech::Noun),
+            ("neural network", PartOfSpeech::Noun),
+            ("knowledge graph", PartOfSpeech::Noun),
+            ("semantic vector", PartOfSpeech::Noun),
+            ("natural correction", PartOfSpeech::Noun),
+            ("self aware", PartOfSpeech::Adjective),
+            ("depends on", PartOfSpeech::Verb),
+            ("leads to", PartOfSpeech::Verb),
+            ("belongs to", PartOfSpeech::Verb),
+            ("is a", PartOfSpeech::Relation),
+            ("derived_from", PartOfSpeech::Relation),
+            ("conscience", PartOfSpeech::Noun),
+            ("aware", PartOfSpeech::Adjective),
+            ("table", PartOfSpeech::Noun),
+            ("stone", PartOfSpeech::Noun),
+        ] {
+            self.register_concept_numeric(phrase, pos, GROUND_CANONICAL, ts);
+        }
+        for w in [
+            "is", "are", "was", "were", "has", "have", "had", "reads", "read", "writes", "write",
+            "watches", "watch", "sleeps", "sleep", "wakes", "wake", "learns", "learn", "creates",
+            "create", "connects", "connect", "causes", "cause", "maximizes", "minimizes", "stores",
+            "store", "contains", "contain", "defines", "define", "represents", "represent",
+        ] {
+            self.register_concept_numeric(w, PartOfSpeech::Verb, GROUND_CANONICAL, ts);
+        }
+        for w in ["i", "you", "he", "she", "it", "we", "they", "who", "what", "which"] {
+            self.register_concept_numeric(w, PartOfSpeech::Pronoun, GROUND_CANONICAL, ts);
+        }
+        for w in ["in", "on", "at", "by", "with", "from", "to", "for", "of", "into", "between"] {
+            self.register_concept_numeric(w, PartOfSpeech::Preposition, GROUND_CANONICAL, ts);
+        }
+        for w in ["and", "or", "but", "then", "if", "when", "because", "while"] {
+            self.register_concept_numeric(w, PartOfSpeech::Conjunction, GROUND_CANONICAL, ts);
+        }
+    }
+
+    pub fn record_thought(
+        &mut self,
+        kind_code: u16,
+        confidence: f32,
+        target_id: u64,
+        aux_id: u64,
+        metric_a: f32,
+        metric_b: f32,
+    ) {
+        self.thoughts.push(ThoughtMetric {
+            ts_ms: now_ms(),
+            kind_code,
+            confidence,
+            target_id,
+            aux_id,
+            metric_a,
+            metric_b,
+        });
+        if self.thoughts.len() > 2048 {
+            let drain = self.thoughts.len() - 2048;
+            self.thoughts.drain(..drain);
+        }
+    }
+
+    /// Register or reinforce a concept purely inside the numerical `KnowledgeManifold`.
+    pub fn register_concept_numeric(
+        &mut self,
+        surface: &str,
+        pos: PartOfSpeech,
+        grounding: f32,
+        ts_ms: u128,
+    ) -> ConceptId {
+        let id = self.codec.intern_concept(surface, pos);
+        let pos_s = pos.to_simplex();
+        let entry = self.manifold.concepts.entry(id).or_insert_with(|| NumericConcept {
+            id,
+            pos: pos_s,
+            grounding,
+            vec: Vec64::from_seed(id, 1.0),
+            frequency: 0,
+            last_ts_ms: ts_ms,
+        });
+        entry.frequency = entry.frequency.saturating_add(1);
+        entry.last_ts_ms = entry.last_ts_ms.max(ts_ms);
+        if grounding > entry.grounding {
+            entry.grounding = grounding;
+            entry.pos = pos_s;
+        }
+        if grounding <= GROUND_NOISE + 0.01 {
+            self.quarantined_noise.insert(id);
+        } else if grounding < GROUND_COMPOSED - 0.01 {
+            self.tentative_concepts.insert(id);
+        } else {
+            self.quarantined_noise.remove(&id);
+            self.tentative_concepts.remove(&id);
+        }
+        id
+    }
+
+    fn blend_composed_vec(&mut self, cid: ConceptId, lid: ConceptId, rid: ConceptId) {
+        let lv = self
+            .manifold
+            .concepts
+            .get(&lid)
+            .map(|c| c.vec)
+            .unwrap_or_else(|| Vec64::from_seed(lid, 1.0));
+        let rv = self
+            .manifold
+            .concepts
+            .get(&rid)
+            .map(|c| c.vec)
+            .unwrap_or_else(|| Vec64::from_seed(rid, 1.0));
+        if let Some(c) = self.manifold.concepts.get_mut(&cid) {
+            c.vec.add_scaled(&lv, 0.35);
+            c.vec.add_scaled(&rv, 0.65);
+            c.vec.normalize();
+        }
+    }
+
+    /// Try pure numeric/POS-simplex morphological composition `left + right`.
+    fn try_compose_pair(&mut self, left: &str, right: &str, ts_ms: u128) -> Result<Option<ConceptId>, ConceptId> {
+        let l = normalize_surface(left);
+        let r = normalize_surface(right);
+        let lid = canonical_id(b"c:", &l);
+        let rid = canonical_id(b"c:", &r);
+        if let Some(&reason_id) = self.adn.compose_blocked.get(&(lid, rid)) {
+            return Err(reason_id);
+        }
+        if let Some(spec) = self.adn.compose_valid.get(&(lid, rid)).cloned() {
+            let cid = self.register_concept_numeric(&spec.combined, spec.pos, GROUND_COMPOSED, ts_ms);
+            let l_reg = self.register_concept_numeric(&l, PartOfSpeech::Prefix, GROUND_CANONICAL, ts_ms);
+            let r_reg = self.register_concept_numeric(&r, PartOfSpeech::Noun, GROUND_INFERRED, ts_ms);
+            let derived_rel = canonical_id(b"c:", "derived_from");
+            self.manifold.insert_edge(cid, derived_rel, l_reg, 0.6, GROUND_COMPOSED, ts_ms);
+            self.manifold.insert_edge(cid, derived_rel, r_reg, 1.0, GROUND_COMPOSED, ts_ms);
+            self.blend_composed_vec(cid, l_reg, r_reg);
+            return Ok(Some(cid));
+        }
+        if let Some(prule) = self.adn.prefixes.get(&l).cloned() {
+            if let Some(stem_pos) = self.manifold.concepts.get(&rid).map(|c| c.pos) {
+                if AdnRules::check_prefix_pos(&prule, stem_pos) {
+                    let combined = format!("{l}{r}");
+                    let pos = PartOfSpeech::from_index(stem_pos.argmax());
+                    let cid = self.register_concept_numeric(&combined, pos, GROUND_COMPOSED, ts_ms);
+                    let l_reg = self.register_concept_numeric(&l, PartOfSpeech::Prefix, GROUND_CANONICAL, ts_ms);
+                    let derived_rel = canonical_id(b"c:", "derived_from");
+                    self.manifold.insert_edge(cid, derived_rel, l_reg, 0.6, GROUND_COMPOSED, ts_ms);
+                    self.manifold.insert_edge(cid, derived_rel, rid, 1.0, GROUND_COMPOSED, ts_ms);
+                    self.blend_composed_vec(cid, l_reg, rid);
+                    return Ok(Some(cid));
+                } else {
+                    return Err(rid);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn resolve_or_decompose_single(&mut self, word: &str, ts_ms: u128) -> ConceptId {
+        let norm = normalize_surface(word);
+        let id = canonical_id(b"c:", &norm);
+        if self.manifold.concepts.contains_key(&id) {
+            if let Some(c) = self.manifold.concepts.get_mut(&id) {
+                c.frequency = c.frequency.saturating_add(1);
+                c.last_ts_ms = c.last_ts_ms.max(ts_ms);
+            }
+            return id;
+        }
+        // Prefix decomposition over existing manifold stems
+        let prefixes: Vec<String> = self.adn.prefixes.keys().cloned().collect();
+        for p in prefixes {
+            if norm.len() > p.len() + 2 && norm.starts_with(&p) {
+                let stem = &norm[p.len()..];
+                let stem_id = canonical_id(b"c:", stem);
+                if self.manifold.concepts.contains_key(&stem_id) {
+                    match self.try_compose_pair(&p, stem, ts_ms) {
+                        Ok(Some(cid)) => return cid,
+                        Err(reason_id) => {
+                            let bad = self.register_concept_numeric(&norm, PartOfSpeech::Unknown, GROUND_NOISE, ts_ms);
+                            self.record_thought(thought_code::ADN_BLOCK, 0.90, bad, reason_id, 1.0, 0.0);
+                            return bad;
+                        }
+                        Ok(None) => {}
+                    }
+                }
+            }
+        }
+        // Suffix decomposition
+        let suffixes: Vec<_> = self.adn.suffixes.values().cloned().collect();
+        for suf in suffixes {
+            if norm.len() > suf.surface.len() + 2 && norm.ends_with(&suf.surface) {
+                let stem = &norm[..norm.len() - suf.surface.len()];
+                let stem_id = canonical_id(b"c:", stem);
+                if let Some(stem_pos) = self.manifold.concepts.get(&stem_id).map(|c| c.pos) {
+                    if AdnRules::check_suffix_pos(&suf, stem_pos) {
+                        let cid = self.register_concept_numeric(&norm, suf.target_pos, GROUND_COMPOSED, ts_ms);
+                        let derived_rel = canonical_id(b"c:", "derived_from");
+                        self.manifold.insert_edge(cid, derived_rel, stem_id, 1.0, GROUND_COMPOSED, ts_ms);
+                        return cid;
+                    }
+                }
+            }
+        }
+
+        // Check noise probability -> Inferred vs Noise Quarantine
+        let np = noise_probability(&norm);
+        if np >= 0.50 {
+            let cid = self.register_concept_numeric(&norm, PartOfSpeech::Unknown, GROUND_NOISE, ts_ms);
+            self.record_thought(thought_code::NOISE_QUARANTINE, 0.15, cid, 0, np, 0.0);
+            cid
+        } else {
+            let pos = infer_pos_fallback(&norm);
+            let cid = self.register_concept_numeric(&norm, pos, GROUND_INFERRED, ts_ms);
+            self.record_thought(thought_code::UNKNOWN_INFERRED, 0.55, cid, 0, np, 1.0);
+            cid
+        }
+    }
+
+    /// Encode text into numeric `EncodedClause`s:
+    /// - When `stage_actor` is `None`: authoritative ingestion mutating `manifold`.
+    /// - When `stage_actor` is `Some((actor_id, ts_ms, allow_corroboration, record_to_staging))`:
+    ///   staged non-mutating parse updating `StagingMemory` only!
+    fn encode_clauses(
+        &mut self,
+        text: &str,
+        stage_actor: Option<(ActorId, u128, bool, bool)>,
+    ) -> (Vec<EncodedClause>, usize, usize) {
+        let mut clauses = Vec::new();
+        let mut total_terms = 0usize;
+        let mut noise_terms = 0usize;
+        let ts_now = stage_actor.map(|x| x.1).unwrap_or_else(now_ms);
+
+        for raw_line in split_clauses(text) {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let inline_attrs = extract_inline_attrs(trimmed);
+            let words = lex_words(trimmed);
+            if words.is_empty() {
+                continue;
+            }
+
+            let mut raw_tokens: Vec<EncodedToken> = Vec::new();
+            let mut i = 0usize;
+            while i < words.len() {
+                let max_span = self.codec.max_phrase_words.min(words.len() - i);
+                let mut matched_span = None;
+                for span in (2..=max_span).rev() {
+                    let cand = words[i..i + span].join(" ");
+                    let cid = canonical_id(b"c:", &cand);
+                    if let Some(nc) = self.manifold.concepts.get(&cid) {
+                        matched_span = Some((span, cid, PartOfSpeech::from_index(nc.pos.argmax()), nc.pos, if nc.grounding <= GROUND_NOISE + 0.01 { 0.9 } else { 0.0 }));
+                        break;
+                    }
+                }
+                if let Some((span, cid, pos, simplex, ns)) = matched_span {
+                    total_terms += 1;
+                    raw_tokens.push(EncodedToken {
+                        concept_id: cid,
+                        pos,
+                        pos_simplex: simplex,
+                        noise_score: ns,
+                    });
+                    i += span;
+                    continue;
+                }
+
+                if stage_actor.is_none() && i + 1 < words.len() {
+                    match self.try_compose_pair(&words[i], &words[i + 1], ts_now) {
+                        Ok(Some(cid)) => {
+                            let nc = self.manifold.concepts.get(&cid).unwrap();
+                            let simplex = nc.pos;
+                            self.record_thought(thought_code::ADN_COMPOSE, 0.85, cid, 0, 1.0, 0.0);
+                            total_terms += 1;
+                            raw_tokens.push(EncodedToken {
+                                concept_id: cid,
+                                pos: PartOfSpeech::from_index(simplex.argmax()),
+                                pos_simplex: simplex,
+                                noise_score: 0.0,
+                            });
+                            i += 2;
+                            continue;
+                        }
+                        Err(reason_id) => {
+                            self.record_thought(thought_code::ADN_BLOCK, 0.90, reason_id, 0, 1.0, 0.0);
+                        }
+                        Ok(None) => {}
+                    }
+                }
+
+                let w = &words[i];
+                if !is_stopword(w) {
+                    total_terms += 1;
+                    if let Some((actor_id, ts_ms, allow_corr, record_staging)) = stage_actor {
+                        let norm = normalize_surface(w);
+                        let cid = canonical_id(b"c:", &norm);
+                        if let Some(nc) = self.manifold.concepts.get(&cid) {
+                            let ns = if nc.grounding <= GROUND_NOISE + 0.01 { 0.95 } else { 0.0 };
+                            if ns >= 0.5 {
+                                noise_terms += 1;
+                            }
+                            raw_tokens.push(EncodedToken {
+                                concept_id: cid,
+                                pos: PartOfSpeech::from_index(nc.pos.argmax()),
+                                pos_simplex: nc.pos,
+                                noise_score: ns,
+                            });
+                        } else {
+                            let np = noise_probability(&norm);
+                            let pos = if np >= 0.5 { PartOfSpeech::Unknown } else { infer_pos_fallback(&norm) };
+                            let simplex = pos.to_simplex();
+                            if np >= 0.5 {
+                                noise_terms += 1;
+                            }
+                            if record_staging {
+                                // Only intern clean/candidate label in outer codec for human debugging; StagingMemory stays numeric
+                                self.codec.id_to_surface.entry(cid).or_insert(norm);
+                                self.staging.record_concept(cid, simplex, np, actor_id, ts_ms, allow_corr);
+                            }
+                            raw_tokens.push(EncodedToken {
+                                concept_id: cid,
+                                pos,
+                                pos_simplex: simplex,
+                                noise_score: np,
+                            });
+                        }
+                    } else {
+                        let cid = self.resolve_or_decompose_single(w, ts_now);
+                        let nc = self.manifold.concepts.get(&cid).unwrap();
+                        let ns = if nc.grounding <= GROUND_NOISE + 0.01 { 0.95 } else { 0.0 };
+                        raw_tokens.push(EncodedToken {
+                            concept_id: cid,
+                            pos: PartOfSpeech::from_index(nc.pos.argmax()),
+                            pos_simplex: nc.pos,
+                            noise_score: ns,
+                        });
+                    }
+                }
+                i += 1;
+            }
+
+            if raw_tokens.is_empty() {
+                continue;
+            }
+
+            let verb_pos = raw_tokens
+                .iter()
+                .position(|t| matches!(t.pos, PartOfSpeech::Verb | PartOfSpeech::Relation));
+
+            let mut subject_ids = Vec::new();
+            let mut predicate_ids = Vec::new();
+            let mut object_ids = Vec::new();
+
+            for (idx, tok) in raw_tokens.iter().enumerate() {
+                match verb_pos {
+                    Some(vp) if idx < vp => {
+                        if tok.pos.is_entity_like() {
+                            subject_ids.push(tok.concept_id);
+                        }
+                    }
+                    Some(vp) if idx == vp => predicate_ids.push(tok.concept_id),
+                    Some(_) => {
+                        if tok.pos.is_entity_like() {
+                            object_ids.push(tok.concept_id);
+                        } else if tok.pos == PartOfSpeech::Verb {
+                            predicate_ids.push(tok.concept_id);
+                        }
+                    }
+                    None => {
+                        if tok.pos.is_entity_like() {
+                            subject_ids.push(tok.concept_id);
+                        }
+                    }
+                }
+            }
+
+            let mut edges = Vec::new();
+            if let Some(&pred_id) = predicate_ids.first() {
+                for &s in &subject_ids {
+                    for &o in &object_ids {
+                        edges.push((s, pred_id, o));
+                        if let Some((actor_id, ts_ms, allow_corr, record_staging)) = stage_actor {
+                            if record_staging {
+                                self.staging.record_edge(s, pred_id, o, actor_id, ts_ms, allow_corr);
+                            }
+                        } else {
+                            self.manifold.insert_edge(s, pred_id, o, 0.70, GROUND_COMPOSED, ts_now);
+                        }
+                    }
+                }
+            }
+
+            let mut encoded_attrs = Vec::new();
+            if stage_actor.is_none() && !inline_attrs.is_empty() {
+                if let Some(&subj) = subject_ids.first().or_else(|| object_ids.first()) {
+                    for (k, vals) in &inline_attrs {
+                        let rel_id = self.register_concept_numeric(k, PartOfSpeech::Relation, GROUND_CANONICAL, ts_now);
+                        for v in vals {
+                            let val_id = self.register_concept_numeric(v, PartOfSpeech::Noun, GROUND_COMPOSED, ts_now);
+                            encoded_attrs.push((subj, rel_id, val_id));
+                            edges.push((subj, rel_id, val_id));
+                            self.manifold.insert_edge(subj, rel_id, val_id, 0.90, GROUND_CANONICAL, ts_now);
+                        }
+                    }
+                }
+            }
+
+            clauses.push(EncodedClause {
+                raw: trimmed.to_string(),
+                tokens: raw_tokens,
+                subject_ids,
+                predicate_ids,
+                object_ids,
+                edges,
+                inline_attrs: encoded_attrs,
+            });
+        }
+        (clauses, total_terms, noise_terms)
+    }
+
+    fn vectorize_clauses(&self, clauses: &[EncodedClause]) -> HybridStateVector {
+        let mut weights: BTreeMap<ConceptId, f32> = BTreeMap::new();
+        for c in clauses {
+            let verb_pos = c
+                .tokens
+                .iter()
+                .position(|t| matches!(t.pos, PartOfSpeech::Verb | PartOfSpeech::Relation));
+            for (idx, tok) in c.tokens.iter().enumerate() {
+                let role_w = match verb_pos {
+                    Some(vp) if idx < vp => if tok.pos.is_entity_like() { 1.50 } else { 0.85 },
+                    Some(vp) if idx == vp => 1.35,
+                    Some(_) => if tok.pos.is_entity_like() { 1.25 } else { 0.85 },
+                    None => if tok.pos.is_entity_like() { 1.50 } else { 0.85 },
+                };
+                let ground_w = self
+                    .manifold
+                    .concepts
+                    .get(&tok.concept_id)
+                    .map(|nc| nc.grounding)
+                    .unwrap_or_else(|| if tok.noise_score >= 0.5 { GROUND_NOISE } else { 0.40 });
+                *weights.entry(tok.concept_id).or_insert(0.0) += role_w * ground_w;
+            }
+            for &(_, r_id, v_id) in &c.inline_attrs {
+                *weights.entry(r_id).or_insert(0.0) += 1.15;
+                *weights.entry(v_id).or_insert(0.0) += 1.15;
+            }
+        }
+        HybridStateVector::from_weighted_concepts(weights, &self.manifold.concepts)
+    }
+
+    fn collect_edge_map(clauses: &[EncodedClause]) -> BTreeMap<(ConceptId, RelationId, ConceptId), f32> {
+        let mut map = BTreeMap::new();
+        for c in clauses {
+            for &e in &c.edges {
+                *map.entry(e).or_insert(0.0) += 1.0;
+            }
+        }
+        map
+    }
+
+    pub fn load_outsideworld_tsv(&mut self, path: &Path) -> Result<usize, String> {
+        let content = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let ts = now_ms();
+        let mut loaded = 0usize;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            match cols.first().copied() {
+                Some("CONCEPT") if cols.len() >= 4 => {
+                    let pos = PartOfSpeech::from_str(cols[2]);
+                    self.register_concept_numeric(cols[1], pos, GROUND_CANONICAL, ts);
+                    loaded += 1;
+                }
+                Some("REL") if cols.len() >= 4 => {
+                    let s = self.register_concept_numeric(cols[1], PartOfSpeech::Noun, GROUND_CANONICAL, ts);
+                    let r = self.register_concept_numeric(cols[2], PartOfSpeech::Relation, GROUND_CANONICAL, ts);
+                    let o = self.register_concept_numeric(cols[3], PartOfSpeech::Noun, GROUND_CANONICAL, ts);
+                    self.manifold.insert_edge(s, r, o, 1.0, GROUND_CANONICAL, ts);
+                    loaded += 1;
+                }
+                Some("ATTR") if cols.len() >= 4 => {
+                    let s = self.register_concept_numeric(cols[1], PartOfSpeech::Noun, GROUND_CANONICAL, ts);
+                    let r = self.register_concept_numeric(cols[2], PartOfSpeech::Relation, GROUND_CANONICAL, ts);
+                    for v in cols[3].split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let o = self.register_concept_numeric(v, PartOfSpeech::Noun, GROUND_CANONICAL, ts);
+                        self.manifold.insert_edge(s, r, o, 0.95, GROUND_CANONICAL, ts);
+                    }
+                    loaded += 1;
+                }
+                _ => {}
+            }
+        }
+        self.record_thought(thought_code::WORLD_LOADED, 1.0, 0, 0, loaded as f32, 0.0);
+        Ok(loaded)
+    }
+
+    pub fn load_snapshot(&mut self, path: &Path) -> Result<usize, String> {
+        let content = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if !content.contains("# FORMAT euglena_math_state v3") && !content.contains("# FORMAT euglena_state v2") {
+            return Ok(0);
+        }
+        let ts = now_ms();
+        let mut loaded = 0usize;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            match cols.first().copied() {
+                Some("DICT") if cols.len() >= 5 => {
+                    let pos = PartOfSpeech::from_str(cols[2]);
+                    let grounding = match cols[3] {
+                        "Canonical" => GROUND_CANONICAL,
+                        "Composed" => GROUND_COMPOSED,
+                        "InferredContext" => GROUND_INFERRED,
+                        "UnresolvedNoise" => GROUND_NOISE,
+                        other => other.parse::<f32>().unwrap_or(GROUND_INFERRED),
+                    };
+                    self.register_concept_numeric(cols[4], pos, grounding, ts);
+                    loaded += 1;
+                }
+                Some("DICT_LINK") if cols.len() >= 5 => {
+                    let s = canonical_id(b"c:", cols[1]);
+                    let r = self.register_concept_numeric(cols[2], PartOfSpeech::Relation, GROUND_INFERRED, ts);
+                    let d = canonical_id(b"c:", cols[3]);
+                    let w = cols[4].parse::<f32>().unwrap_or(0.5);
+                    if self.manifold.concepts.contains_key(&s) && self.manifold.concepts.contains_key(&d) {
+                        self.manifold.insert_edge(s, r, d, w, GROUND_INFERRED, ts);
+                        loaded += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if loaded > 0 {
+            self.record_thought(thought_code::SNAPSHOT_LOADED, 0.95, 0, 0, loaded as f32, 0.0);
+        }
+        Ok(loaded)
+    }
+
+    pub fn load_staging_tsv(&mut self, path: &Path) -> Result<usize, String> {
+        let content = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let mut loaded = 0usize;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            match cols.first().copied() {
+                Some("STAGED_CONCEPT") if cols.len() >= 9 => {
+                    let surf = normalize_surface(cols[1]);
+                    let pos = PartOfSpeech::from_str(cols[2]);
+                    let cid = self.codec.intern_concept(&surf, pos);
+                    let speakers: BTreeSet<ActorId> = cols[8]
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| self.codec.intern_actor(s))
+                        .collect();
+                    let noise_score = cols[3].parse::<f32>().unwrap_or(if cols[3] == "true" { 0.95 } else { 0.0 });
+                    self.staging.concepts.insert(
+                        cid,
+                        crate::staging::StagedConceptEntry {
+                            concept_id: cid,
+                            pos: pos.to_simplex(),
+                            noise_score,
+                            speakers,
+                            mentions: cols[4].parse().unwrap_or(1),
+                            first_ts_ms: cols[5].parse().unwrap_or(0),
+                            last_ts_ms: cols[6].parse().unwrap_or(0),
+                            promoted: cols[7] == "true",
+                        },
+                    );
+                    loaded += 1;
+                }
+                Some("STAGED_EDGE") if cols.len() >= 9 => {
+                    let s = self.codec.intern_concept(cols[1], PartOfSpeech::Unknown);
+                    let r = self.codec.intern_concept(cols[2], PartOfSpeech::Relation);
+                    let d = self.codec.intern_concept(cols[3], PartOfSpeech::Unknown);
+                    let speakers: BTreeSet<ActorId> = cols[8]
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| self.codec.intern_actor(s))
+                        .collect();
+                    self.staging.edges.insert(
+                        (s, r, d),
+                        crate::staging::StagedEdgeEntry {
+                            src: s,
+                            rel: r,
+                            dst: d,
+                            speakers,
+                            mentions: cols[4].parse().unwrap_or(1),
+                            first_ts_ms: cols[5].parse().unwrap_or(0),
+                            last_ts_ms: cols[6].parse().unwrap_or(0),
+                            promoted: cols[7] == "true",
+                        },
+                    );
+                    loaded += 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(loaded)
+    }
+
+    pub fn load_interactions_tsv(&mut self, path: &Path) -> Result<usize, String> {
+        let content = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let mut loaded = 0usize;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            if cols.first().copied() == Some("INTERACTION") && cols.len() >= 7 {
+                let ts_ms = cols[1].parse::<u128>().unwrap_or(0);
+                let actor_id = self.codec.intern_actor(cols[2]);
+                let question = cols[3].to_string();
+                let answer = cols[4].to_string();
+                let cids: Vec<ConceptId> = cols[5]
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<ConceptId>().ok())
+                    .collect();
+                let score = cols[6].parse::<f32>().unwrap_or(0.0);
+
+                let is_q = self.actors.get(&actor_id).map(|p| p.quarantined).unwrap_or(false);
+                let (q_clauses, total_terms, noise_terms) =
+                    self.encode_clauses(&question, Some((actor_id, ts_ms, !is_q, true)));
+                let q_blob = self.vectorize_clauses(&q_clauses);
+                let noise_ratio = if total_terms > 0 { noise_terms as f32 / total_terms as f32 } else { 0.0 };
+                let imp_pad = SurfaceCodec::encode_affect_impulse(&question, noise_ratio);
+
+                let prof = self.actors.entry(actor_id).or_insert_with(|| ActorProfile {
+                    actor_id,
+                    ..Default::default()
+                });
+                prof.interactions_count += 1;
+                prof.last_seen_ms = prof.last_seen_ms.max(ts_ms);
+                let cur_pad = AffectPAD {
+                    valence: prof.pad_sentiment[0],
+                    arousal: prof.pad_sentiment[1],
+                    dominance: prof.pad_sentiment[2],
+                }
+                .blend(imp_pad, 0.30);
+                prof.pad_sentiment = [cur_pad.valence, cur_pad.arousal, cur_pad.dominance];
+                prof.total_mentions += total_terms;
+                prof.noise_mentions += noise_terms;
+                if prof.total_mentions >= 4
+                    && (prof.noise_mentions as f32) / (prof.total_mentions as f32) >= 0.35
+                {
+                    prof.quarantined = true;
+                }
+                for (&cid, &w) in &q_blob.sparse {
+                    *prof.topic_weights.entry(cid).or_insert(0.0) += w;
+                }
+
+                self.interactions.push(InteractionRecord {
+                    ts_ms,
+                    actor_id,
+                    question,
+                    answer,
+                    concept_ids: cids,
+                    query_blob: q_blob,
+                    score,
+                });
+                loaded += 1;
+            }
+        }
+        self.promote_corroborated_staging();
+        if loaded > 0 {
+            self.dirty_for_analysis = true;
+        }
+        Ok(loaded)
+    }
+
+    pub fn ingest_file(&mut self, path: &Path) -> Result<IngestOutcome, String> {
+        let interp = FileMimeTool::identify_file(path, &self.known_rag_exts);
+        if let FileInterpreter::UnsupportedBinary { ref mime } = interp {
+            return Ok(IngestOutcome::SkippedBinary(mime.clone()));
+        }
+        let content = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        self.ingest_content(&path.to_string_lossy(), interp, &content)
+    }
+
+    pub fn ingest_content(
+        &mut self,
+        key: &str,
+        interp: FileInterpreter,
+        content: &str,
+    ) -> Result<IngestOutcome, String> {
+        let file_id = canonical_id(b"f:", key);
+        self.codec.id_to_surface.entry(file_id).or_insert_with(|| key.to_string());
+        let sha = sha256_hex(content.as_bytes());
+        if let Some(existing) = self.files.get(&file_id) {
+            if existing.latest_sha256 == sha {
+                return Ok(IngestOutcome::UnchangedDuplicate);
+            }
+        }
+
+        let (parsed, total_terms, noise_terms) = self.encode_clauses(content, None);
+        let new_blob = self.vectorize_clauses(&parsed);
+        let new_edges = Self::collect_edge_map(&parsed);
+        let new_clauses: Vec<String> = parsed.iter().map(|c| c.raw.clone()).collect();
+        let ts_ms = now_ms();
+
+        // Mathematical predictive error & sensory drive update
+        let noise_ratio = if total_terms > 0 { noise_terms as f32 / total_terms as f32 } else { 0.0 };
+        let sensory = SurfaceCodec::encode_sensory_stimulus(total_terms, new_edges.len(), noise_ratio, content.len());
+        let effort = (total_terms as f32).max(1.0) * 0.02;
+        let (_err, surprise, _gate) = self.observer.observe(&new_blob.dense, effort);
+        let efficiency = PredictiveObserver::intelligence_efficiency(
+            sensory.weighted_salience(),
+            effort,
+            sensory.pain_interrupt(),
+        );
+        self.affect = self.affect.blend(
+            AffectPAD {
+                valence: 0.45 - 0.85 * noise_ratio,
+                arousal: (0.25 + 0.55 * surprise).clamp(0.0, 1.0),
+                dominance: (0.35 + 0.20 * efficiency.min(1.0) - 0.5 * noise_ratio).clamp(-1.0, 1.0),
+            },
+            self.morals.emotional_gain,
+        );
+
+        self.index.index_entity(file_id, &new_blob.sparse);
+
+        if let Some(prev) = self.files.get_mut(&file_id) {
+            let rev = (prev.deltas.len() as u32) + 1;
+            let old_set: BTreeSet<&str> = prev.latest_clauses.iter().map(String::as_str).collect();
+            let new_set: BTreeSet<&str> = new_clauses.iter().map(String::as_str).collect();
+            let added_clauses: Vec<String> = new_set.difference(&old_set).map(|s| (*s).to_string()).collect();
+            let removed_clauses: Vec<String> = old_set.difference(&new_set).map(|s| (*s).to_string()).collect();
+
+            let old_edges: BTreeSet<_> = prev.edges_weight.keys().copied().collect();
+            let new_ekeys: BTreeSet<_> = new_edges.keys().copied().collect();
+            let added_edges: Vec<_> = new_ekeys.difference(&old_edges).copied().collect();
+            let removed_edges: Vec<_> = old_edges.difference(&new_ekeys).copied().collect();
+
+            let vector_delta = new_blob.diff(&prev.blob);
+            let added_c = added_clauses.len();
+            let rem_c = removed_clauses.len();
+            let d_cnt = vector_delta.len();
+
+            prev.deltas.push(FileDelta {
+                revision: rev,
+                ts_ms,
+                sha256: sha.clone(),
+                added_clauses,
+                removed_clauses,
+                added_edges,
+                removed_edges,
+                vector_delta,
+            });
+            prev.latest_sha256 = sha;
+            prev.latest_clauses = new_clauses;
+            prev.encoded_clauses = parsed;
+            prev.blob = new_blob;
+            prev.edges_weight = new_edges;
+            prev.interpreter = interp;
+            prev.surprise = surprise;
+            prev.efficiency = efficiency;
+
+            self.dirty_for_analysis = true;
+            self.record_thought(thought_code::FILE_DELTA, 0.95, file_id, 0, surprise, efficiency);
+            return Ok(IngestOutcome::DeltaStored {
+                revision: rev,
+                added_clauses: added_c,
+                removed_clauses: rem_c,
+                delta_concepts: d_cnt,
+            });
+        }
+
+        let concept_count = new_blob.sparse.len();
+        let edge_count = new_edges.len();
+        let init_delta = FileDelta {
+            revision: 1,
+            ts_ms,
+            sha256: sha.clone(),
+            added_clauses: new_clauses.clone(),
+            removed_clauses: Vec::new(),
+            added_edges: new_edges.keys().copied().collect(),
+            removed_edges: Vec::new(),
+            vector_delta: new_blob.sparse.clone(),
+        };
+        self.path_to_file_id.insert(key.to_string(), file_id);
+        self.files.insert(
+            file_id,
+            FileKnowledge {
+                file_id,
+                path: key.to_string(),
+                interpreter: interp,
+                latest_sha256: sha,
+                latest_clauses: new_clauses,
+                encoded_clauses: parsed,
+                blob: new_blob,
+                edges_weight: new_edges,
+                deltas: vec![init_delta],
+                surprise,
+                efficiency,
+            },
+        );
+        self.dirty_for_analysis = true;
+        self.record_thought(thought_code::FILE_ADDED, 0.95, file_id, 0, surprise, efficiency);
+        Ok(IngestOutcome::Added {
+            revision: 1,
+            concepts: concept_count,
+            edges: edge_count,
+        })
+    }
+
+    pub fn compare_meaning(&self, path_a: &str, path_b: &str) -> Option<(f32, f32, bool)> {
+        let a = self.files.get(&canonical_id(b"f:", path_a))?;
+        let b = self.files.get(&canonical_id(b"f:", path_b))?;
+        let vec_sim = a.blob.cosine(&b.blob);
+        let graph_sim = KnowledgeManifold::edge_jaccard(&a.edges_weight, &b.edges_weight);
+        let combined = 0.70 * vec_sim + 0.30 * graph_sim;
+        Some((vec_sim, graph_sim, combined >= 0.65))
+    }
+
+    pub fn lookup_concept_id(&self, phrase: &str) -> Option<ConceptId> {
+        let id = canonical_id(b"c:", phrase);
+        self.manifold.concepts.contains_key(&id).then_some(id)
+    }
+
+    /// Promote staged numeric concepts & edges once corroborated by `>= 2` clean actors or known workspace docs.
+    pub fn promote_corroborated_staging(&mut self) -> usize {
+        let ts = now_ms();
+        let mut promoted = 0usize;
+        let doc_contains = |cid: ConceptId| -> bool {
+            self.files.values().any(|fk| fk.blob.sparse.contains_key(&cid))
+        };
+
+        let ready_concepts: Vec<(ConceptId, PartOfSpeech)> = self
+            .staging
+            .concepts
+            .values()
+            .filter(|c| !c.promoted && c.noise_score < 0.50 && (c.speakers.len() >= 2 || doc_contains(c.concept_id)))
+            .map(|c| (c.concept_id, PartOfSpeech::from_index(c.pos.argmax())))
+            .collect();
+
+        for (cid, pos) in ready_concepts {
+            if let Some(surf) = self.codec.decode(cid).map(str::to_string) {
+                self.register_concept_numeric(&surf, pos, GROUND_INFERRED, ts);
+            } else {
+                self.manifold.concepts.entry(cid).or_insert_with(|| NumericConcept {
+                    id: cid,
+                    pos: pos.to_simplex(),
+                    grounding: GROUND_INFERRED,
+                    vec: Vec64::from_seed(cid, 1.0),
+                    frequency: 1,
+                    last_ts_ms: ts,
+                });
+                self.tentative_concepts.insert(cid);
+            }
+            if let Some(sc) = self.staging.concepts.get_mut(&cid) {
+                sc.promoted = true;
+            }
+            self.record_thought(thought_code::STAGING_PROMOTED, 0.75, cid, 0, 1.0, 0.0);
+            promoted += 1;
+        }
+
+        let ready_edges: Vec<(ConceptId, RelationId, ConceptId)> = self
+            .staging
+            .edges
+            .values()
+            .filter(|e| !e.promoted && e.speakers.len() >= 2)
+            .map(|e| (e.src, e.rel, e.dst))
+            .collect();
+        for (s, r, d) in ready_edges {
+            if self.manifold.concepts.contains_key(&s) && self.manifold.concepts.contains_key(&d) {
+                self.manifold.insert_edge(s, r, d, 0.35, GROUND_INFERRED, ts);
+                if let Some(se) = self.staging.edges.get_mut(&(s, r, d)) {
+                    se.promoted = true;
+                }
+                self.record_thought(thought_code::STAGING_PROMOTED, 0.70, s, d, 0.35, 0.0);
+                promoted += 1;
+            }
+        }
+        promoted
+    }
+
+    pub fn rollback_interlocutor(&mut self, interlocutor: &str) -> usize {
+        let actor_id = self.codec.intern_actor(interlocutor);
+        let removed = self.staging.rollback_actor(actor_id);
+        let prof = self.actors.entry(actor_id).or_insert_with(|| ActorProfile {
+            actor_id,
+            ..Default::default()
+        });
+        prof.quarantined = true;
+        self.target_sentiments.insert(
+            actor_id,
+            AffectPAD {
+                valence: -0.60,
+                arousal: 0.70,
+                dominance: -0.30,
+            },
+        );
+        self.record_thought(thought_code::ACTOR_ROLLED_BACK, 0.95, actor_id, 0, removed as f32, -0.60);
+        self.dirty_for_analysis = true;
+        removed
+    }
+
+    /// Invoke discovered workspace tools (`man-pages`, `agent-browser`, `linux-kb`) on a query term and feed findings into the manifold.
+    pub fn probe_workspace_tools(&mut self, term: &str) -> Vec<String> {
+        let ts = now_ms();
+        let obs = self.tools.probe_term(term);
+        let mut summaries = Vec::with_capacity(obs.len());
+        for o in obs {
+            for (s, r, dst) in &o.discovered_facts {
+                let sid = self.register_concept_numeric(s, PartOfSpeech::Noun, GROUND_INFERRED, ts);
+                let rid = self.register_concept_numeric(r, PartOfSpeech::Relation, GROUND_CANONICAL, ts);
+                let did = self.register_concept_numeric(dst, PartOfSpeech::Noun, GROUND_CANONICAL, ts);
+                self.manifold.insert_edge(sid, rid, did, o.confidence, GROUND_INFERRED, ts);
+                self.record_thought(thought_code::TOOL_OBSERVATION, o.confidence, sid, did, 1.0, 0.0);
+            }
+            summaries.push(format!("[{}] {}", o.tool_name, o.summary));
+        }
+        self.dirty_for_analysis = true;
+        summaries
+    }
+
+    pub fn ask_as(
+        &mut self,
+        interlocutor: &str,
+        question: &str,
+        interactions_log: Option<&Path>,
+    ) -> String {
+        let speaker_norm = self.codec.intern_actor(interlocutor);
+        let speaker_label = self.codec.decode(speaker_norm).unwrap_or("anonymous").to_string();
+        let ts_ms = now_ms();
+        let is_quarantined = self.actors.get(&speaker_norm).map(|p| p.quarantined).unwrap_or(false);
+
+        let (q_clauses, total_terms, noise_terms) =
+            self.encode_clauses(question, Some((speaker_norm, ts_ms, !is_quarantined, true)));
+        let q_blob = self.vectorize_clauses(&q_clauses);
+        let q_edges = Self::collect_edge_map(&q_clauses);
+        let noise_ratio = if total_terms > 0 { noise_terms as f32 / total_terms as f32 } else { 0.0 };
+        let impulse = SurfaceCodec::encode_affect_impulse(question, noise_ratio);
+
+        let q_lower = question.to_ascii_lowercase();
+        let asking_diff = q_lower.contains("changed") || q_lower.contains("diff");
+
+        let mut best_prior: Option<(f32, usize)> = None;
+        for (idx, prev) in self.interactions.iter().enumerate() {
+            let sim = q_blob.cosine(&prev.query_blob);
+            if sim > 0.25 && best_prior.map(|(s, _)| sim > s).unwrap_or(true) {
+                best_prior = Some((sim, idx));
+            }
+        }
+
+        let (reply, best_score) = if self.files.is_empty() {
+            if let Some((sim, idx)) = best_prior {
+                let prev = &self.interactions[idx];
+                let prev_name = self.codec.decode(prev.actor_id).unwrap_or("user");
+                (
+                    format!(
+                        "speaker={speaker_label} | past_interaction(with={prev_name}, sim={sim:.3}) | answer=\"{}\"",
+                        prev.answer
+                    ),
+                    sim,
+                )
+            } else {
+                ("No files ingested yet.".to_string(), 0.0)
+            }
+        } else {
+            // Fast candidate prefilter via inverted posting index (with fallback to all files if small/zero overlap)
+            let mut candidate_ids: Vec<u64> = self
+                .index
+                .candidates(&q_blob.sparse, 8)
+                .into_iter()
+                .map(|(fid, _)| fid)
+                .collect();
+            if candidate_ids.is_empty() {
+                candidate_ids = self.files.keys().copied().collect();
+            }
+
+            let mut ranked: Vec<(f32, &FileKnowledge)> = candidate_ids
+                .iter()
+                .filter_map(|fid| self.files.get(fid))
+                .map(|fk| {
+                    let v = q_blob.cosine(&fk.blob);
+                    let g = KnowledgeManifold::edge_jaccard(&q_edges, &fk.edges_weight);
+                    (0.75 * v + 0.25 * g, fk)
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+            if let Some(&(score, best_file)) = ranked.first() {
+                if asking_diff {
+                    if let Some(last) = best_file.deltas.last() {
+                        (
+                            format!(
+                                "file={} rev={} (+{} clauses, -{} clauses, delta_concepts={}) added={:?} removed={:?}",
+                                best_file.path,
+                                last.revision,
+                                last.added_clauses.len(),
+                                last.removed_clauses.len(),
+                                last.vector_delta.len(),
+                                last.added_clauses,
+                                last.removed_clauses
+                            ),
+                            score,
+                        )
+                    } else {
+                        ("No delta history recorded.".to_string(), score)
+                    }
+                } else {
+                    let mut best_clause = best_file.latest_clauses.first().cloned().unwrap_or_default();
+                    let mut best_clause_score = -1.0f32;
+                    for (idx, enc) in best_file.encoded_clauses.iter().enumerate() {
+                        let b = self.vectorize_clauses(std::slice::from_ref(enc));
+                        let s = q_blob.cosine(&b);
+                        if s > best_clause_score {
+                            best_clause_score = s;
+                            if let Some(raw) = best_file.latest_clauses.get(idx) {
+                                best_clause = raw.clone();
+                            }
+                        }
+                    }
+                    let mut rel_notes = Vec::new();
+                    for &(s, r, o) in best_file.edges_weight.keys() {
+                        if q_blob.sparse.contains_key(&s)
+                            || q_blob.sparse.contains_key(&o)
+                            || q_blob.sparse.contains_key(&r)
+                        {
+                            let sn = self.codec.decode(s).unwrap_or("?");
+                            let rn = self.codec.decode(r).unwrap_or("?");
+                            let on = self.codec.decode(o).unwrap_or("?");
+                            let pl = self.manifold.transe_plausibility(s, r, o);
+                            rel_notes.push(format!("({sn}) -[{rn}:{pl:.2}]-> ({on})"));
+                        }
+                    }
+                    let mut out = format!(
+                        "best_file={} (score={:.3}) | answer=\"{}\" | relations=[{}]",
+                        best_file.path,
+                        score,
+                        best_clause,
+                        rel_notes.into_iter().take(6).collect::<Vec<_>>().join("; ")
+                    );
+                    if let Some((sim, idx)) = best_prior {
+                        if sim > score {
+                            let prev = &self.interactions[idx];
+                            let prev_name = self.codec.decode(prev.actor_id).unwrap_or("user");
+                            out.push_str(&format!(
+                                " | prior_memory(speaker={prev_name}, sim={sim:.3}, q=\"{}\")",
+                                prev.question
+                            ));
+                        }
+                    }
+                    (out, score)
+                }
+            } else {
+                ("No matching knowledge found.".to_string(), 0.0)
+            }
+        };
+
+        // Update numeric actor profile + moral harm check
+        let prof = self.actors.entry(speaker_norm).or_insert_with(|| ActorProfile {
+            actor_id: speaker_norm,
+            ..Default::default()
+        });
+        prof.interactions_count += 1;
+        prof.last_seen_ms = ts_ms;
+        let next_pad = AffectPAD {
+            valence: prof.pad_sentiment[0],
+            arousal: prof.pad_sentiment[1],
+            dominance: prof.pad_sentiment[2],
+        }
+        .blend(impulse, 0.30);
+        prof.pad_sentiment = [next_pad.valence, next_pad.arousal, next_pad.dominance];
+        prof.total_mentions += total_terms;
+        prof.noise_mentions += noise_terms;
+        let actor_noise = if prof.total_mentions >= 4 {
+            (prof.noise_mentions as f32) / (prof.total_mentions as f32)
+        } else {
+            0.0
+        };
+        let moral_breach = self.morals.violates(actor_noise, 0.0, actor_noise * 0.8);
+        let became_q = !prof.quarantined && (actor_noise >= 0.35 || moral_breach);
+        if became_q {
+            prof.quarantined = true;
+        }
+        if !prof.quarantined {
+            for (&cid, &w) in &q_blob.sparse {
+                *prof.topic_weights.entry(cid).or_insert(0.0) += w;
+            }
+        }
+        if became_q {
+            self.staging.rollback_actor(speaker_norm);
+            self.target_sentiments.insert(
+                speaker_norm,
+                AffectPAD {
+                    valence: -0.55,
+                    arousal: 0.75,
+                    dominance: -0.25,
+                },
+            );
+            self.record_thought(thought_code::ACTOR_QUARANTINED, 0.90, speaker_norm, 0, actor_noise, 0.0);
+        }
+
+        let promoted = self.promote_corroborated_staging();
+        let concept_ids: Vec<ConceptId> = q_blob.sparse.keys().copied().collect();
+        let rec = InteractionRecord {
+            ts_ms,
+            actor_id: speaker_norm,
+            question: question.to_string(),
+            answer: reply.clone(),
+            concept_ids,
+            query_blob: q_blob,
+            score: best_score,
+        };
+        if let Some(log_path) = interactions_log {
+            let _ = Self::append_interaction_tsv(log_path, &speaker_label, &rec);
+            if self.interactions.len() > 2048 {
+                let _ = self.compact_interactions_tsv(log_path, 2048);
+            }
+        }
+        self.interactions.push(rec);
+        self.dirty_for_analysis = true;
+        self.record_thought(
+            thought_code::INTERACTION_STAGED,
+            best_score.clamp(0.30, 1.0),
+            speaker_norm,
+            0,
+            promoted as f32,
+            impulse.valence,
+        );
+        reply
+    }
+
+    pub fn answer(&mut self, question: &str) -> String {
+        self.ask_as("user", question, None)
+    }
+
+    /// Pure mathematical self-reflection & asymmetric forgetting cycle (zero string ops).
+    pub fn run_self_analysis_cycle(&mut self) -> usize {
+        let ts = now_ms();
+        let mut insights = 0usize;
+
+        for fk in self.files.values() {
+            let total = fk.blob.sparse.len().max(1);
+            let mut noise_cnt = 0usize;
+            let mut ranked: Vec<(ConceptId, u32)> = fk
+                .blob
+                .sparse
+                .keys()
+                .map(|&cid| {
+                    if self.quarantined_noise.contains(&cid) {
+                        noise_cnt += 1;
+                    }
+                    let freq = self.manifold.concepts.get(&cid).map(|c| c.frequency).unwrap_or(1);
+                    (cid, freq)
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.1.cmp(&a.1));
+            let hubs: Vec<ConceptId> = ranked.into_iter().take(4).map(|(c, _)| c).collect();
+            let density = (fk.edges_weight.len() as f32) / (total as f32);
+            self.target_impressions.insert(
+                fk.file_id,
+                ImpressionMetric {
+                    ts_ms: ts,
+                    target_id: fk.file_id,
+                    is_actor: false,
+                    concept_count: fk.blob.sparse.len(),
+                    edge_count: fk.edges_weight.len(),
+                    surprise: fk.surprise,
+                    density,
+                    hub_ids: hubs,
+                },
+            );
+            let noise_ratio = (noise_cnt as f32) / (total as f32);
+            let pad = if noise_ratio > 0.25 {
+                AffectPAD {
+                    valence: -0.35,
+                    arousal: 0.65,
+                    dominance: -0.20,
+                }
+            } else {
+                AffectPAD {
+                    valence: 0.45 + (density * 0.1).min(0.45),
+                    arousal: (0.40 + 0.30 * fk.surprise).clamp(0.0, 1.0),
+                    dominance: (0.30 + 0.15 * fk.efficiency.clamp(-1.0, 1.0)).clamp(-1.0, 1.0),
+                }
+            };
+            self.target_sentiments.insert(fk.file_id, pad);
+            insights += 2;
+        }
+
+        // Bounded mathematical similarity checks across neighboring ingested files
+        let fkeys: Vec<u64> = self.files.keys().copied().collect();
+        for i in 0..fkeys.len() {
+            for j in (i + 1)..fkeys.len().min(i + 5) {
+                let fa = &self.files[&fkeys[i]];
+                let fb = &self.files[&fkeys[j]];
+                let v = fa.blob.cosine(&fb.blob);
+                let g = KnowledgeManifold::edge_jaccard(&fa.edges_weight, &fb.edges_weight);
+                if (0.70 * v + 0.30 * g) >= 0.65 {
+                    self.record_thought(thought_code::SEMANTIC_HARMONY, v.max(g), fkeys[i], fkeys[j], v, g);
+                    insights += 1;
+                } else if v < 0.10 {
+                    self.record_thought(thought_code::SEMANTIC_DIVERGENCE, 0.30, fkeys[i], fkeys[j], v, g);
+                    insights += 1;
+                }
+            }
+        }
+
+        for (&actor_id, prof) in &self.actors {
+            let mut ranked: Vec<(ConceptId, f32)> = prof.topic_weights.iter().map(|(&k, &v)| (k, v)).collect();
+            ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let hubs: Vec<ConceptId> = ranked.into_iter().take(4).map(|(c, _)| c).collect();
+            self.target_impressions.insert(
+                actor_id,
+                ImpressionMetric {
+                    ts_ms: ts,
+                    target_id: actor_id,
+                    is_actor: true,
+                    concept_count: prof.topic_weights.len(),
+                    edge_count: prof.interactions_count,
+                    surprise: 0.0,
+                    density: prof.pad_sentiment[0],
+                    hub_ids: hubs,
+                },
+            );
+            let pad = if prof.quarantined || prof.pad_sentiment[0] < -0.15 {
+                AffectPAD {
+                    valence: prof.pad_sentiment[0].min(-0.30),
+                    arousal: 0.65,
+                    dominance: -0.25,
+                }
+            } else if prof.interactions_count >= 2 {
+                AffectPAD {
+                    valence: (0.40 + prof.pad_sentiment[0] * 0.5).clamp(-1.0, 0.95),
+                    arousal: prof.pad_sentiment[1],
+                    dominance: 0.35,
+                }
+            } else {
+                AffectPAD {
+                    valence: 0.20,
+                    arousal: 0.30,
+                    dominance: 0.10,
+                }
+            };
+            self.target_sentiments.insert(actor_id, pad);
+            insights += 2;
+        }
+
+        // Apply asymmetric forgetting decay (`1 hour` base half-life for weak ungrounded edges)
+        let _pruned = self.manifold.apply_forgetting(ts, 3_600_000.0, 0.05);
+        self.record_thought(
+            thought_code::REFLECTION_CYCLE,
+            0.90,
+            0,
+            0,
+            self.observer.last_surprise,
+            self.affect.valence,
+        );
+        self.dirty_for_analysis = false;
+        insights + 1
+    }
+
+    pub fn append_interaction_tsv(
+        path: &Path,
+        speaker_label: &str,
+        rec: &InteractionRecord,
+    ) -> Result<(), String> {
+        let header = "# FORMAT euglena_interactions v2\n# INTERACTION\tts_ms\tinterlocutor\tquestion\tanswer\tconcept_ids\tscore";
+        let cid_list: Vec<String> = rec.concept_ids.iter().map(|id| id.to_string()).collect();
+        let line = format!(
+            "INTERACTION\t{}\t{}\t{}\t{}\t{}\t{:.3}",
+            rec.ts_ms,
+            sanitize_tsv_field(speaker_label),
+            sanitize_tsv_field(&rec.question),
+            sanitize_tsv_field(&rec.answer),
+            cid_list.join(","),
+            rec.score
+        );
+        append_line_sync(path, Some(header), &line)
+    }
+
+    pub fn compact_interactions_tsv(&self, path: &Path, max_records: usize) -> Result<usize, String> {
+        let start = self.interactions.len().saturating_sub(max_records);
+        let kept = &self.interactions[start..];
+        let mut out = String::from(
+            "# FORMAT euglena_interactions v2\n# INTERACTION\tts_ms\tinterlocutor\tquestion\tanswer\tconcept_ids\tscore\n",
+        );
+        for rec in kept {
+            let sp = self.codec.decode(rec.actor_id).unwrap_or("user");
+            let cid_list: Vec<String> = rec.concept_ids.iter().map(|id| id.to_string()).collect();
+            out.push_str(&format!(
+                "INTERACTION\t{}\t{}\t{}\t{}\t{}\t{:.3}\n",
+                rec.ts_ms,
+                sanitize_tsv_field(sp),
+                sanitize_tsv_field(&rec.question),
+                sanitize_tsv_field(&rec.answer),
+                cid_list.join(","),
+                rec.score
+            ));
+        }
+        atomic_write(path, out.as_bytes())?;
+        Ok(kept.len())
+    }
+
+    /// Decode internal mathematical state into human-readable TSV buffers at the persistence boundary.
+    pub fn render_all_state(&self) -> StateRenderBuffers {
+        let mut dict_out = String::from("# FORMAT euglena_math_state v3\n# FORMAT euglena_state v2\n");
+        for (&id, c) in &self.manifold.concepts {
+            let surf = self.codec.decode(id).unwrap_or("?");
+            let pos = PartOfSpeech::from_index(c.pos.argmax());
+            let g_label = if c.grounding >= 0.99 {
+                "Canonical"
+            } else if c.grounding >= 0.80 {
+                "Composed"
+            } else if c.grounding >= 0.50 {
+                "InferredContext"
+            } else {
+                "UnresolvedNoise"
+            };
+            dict_out.push_str(&format!(
+                "DICT\t{id}\t{:?}\t{}\t{}\tfreq={}\n",
+                pos,
+                g_label,
+                sanitize_tsv_field(surf),
+                c.frequency
+            ));
+        }
+        for (&(s, r, d), e) in &self.manifold.edges {
+            let ss = self.codec.decode(s).unwrap_or("?");
+            let rs = self.codec.decode(r).unwrap_or("rel");
+            let ds = self.codec.decode(d).unwrap_or("?");
+            dict_out.push_str(&format!(
+                "DICT_LINK\t{}\t{}\t{}\t{:.3}\n",
+                sanitize_tsv_field(ss),
+                sanitize_tsv_field(rs),
+                sanitize_tsv_field(ds),
+                e.weight
+            ));
+        }
+
+        let mut th_out = String::from("# euglena innerworld thoughts\n# THOUGHT\tts_ms\tkind\tconfidence\tdetail\n");
+        for t in &self.thoughts {
+            let t0 = self.codec.decode(t.target_id).unwrap_or("-");
+            let t1 = self.codec.decode(t.aux_id).unwrap_or("-");
+            th_out.push_str(&format!(
+                "THOUGHT\t{}\t{}\t{:.2}\t{}|{}|a={:.2}|b={:.2}\n",
+                t.ts_ms,
+                thought_code::label(t.kind_code),
+                t.confidence,
+                sanitize_tsv_field(t0),
+                sanitize_tsv_field(t1),
+                t.metric_a,
+                t.metric_b
+            ));
+        }
+
+        let mut imp_out = String::from("# euglena innerworld impressions\n# IMPRESSION\tts_ms\tsubject\tsummary\tvector_density\n");
+        for imp in self.target_impressions.values() {
+            let subj_prefix = if imp.is_actor { "interlocutor:" } else { "file:" };
+            let name = self.codec.decode(imp.target_id).unwrap_or("?");
+            let hubs: Vec<&str> = imp.hub_ids.iter().filter_map(|id| self.codec.decode(*id)).collect();
+            imp_out.push_str(&format!(
+                "IMPRESSION\t{}\t{}{}\tconcepts={} edges={} surprise={:.2} hubs=[{}]\t{:.3}\n",
+                imp.ts_ms,
+                subj_prefix,
+                sanitize_tsv_field(name),
+                imp.concept_count,
+                imp.edge_count,
+                imp.surprise,
+                hubs.join(", "),
+                imp.density
+            ));
+        }
+
+        let mut sent_out = String::from("# euglena innerworld sentiments (PAD projection)\n# SENTIMENT\tts_ms\ttarget\tlabel\tvalence\tarousal\tdominance\n");
+        for (&tid, pad) in &self.target_sentiments {
+            let is_actor = self.actors.contains_key(&tid);
+            let prefix = if is_actor { "interlocutor:" } else { "file:" };
+            let name = self.codec.decode(tid).unwrap_or("?");
+            sent_out.push_str(&format!(
+                "SENTIMENT\t{}\t{}{}\t{}\t{:.2}\t{:.2}\t{:.2}\n",
+                now_ms(),
+                prefix,
+                sanitize_tsv_field(name),
+                SurfaceCodec::decode_pad_label(*pad),
+                pad.valence,
+                pad.arousal,
+                pad.dominance
+            ));
+        }
+
+        let mut act_out = String::from("# FORMAT euglena_interlocutors v2\n# INTERLOCUTOR\tname\tcount\tlast_seen_ms\tvalence\tquarantined\ttop_topics\n");
+        for prof in self.actors.values() {
+            let name = self.codec.decode(prof.actor_id).unwrap_or("?");
+            let mut topics: Vec<(&ConceptId, &f32)> = prof.topic_weights.iter().collect();
+            topics.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let top_names: Vec<String> = topics
+                .into_iter()
+                .take(5)
+                .map(|(&cid, &w)| format!("{}:{w:.2}", self.codec.decode(cid).unwrap_or("?")))
+                .collect();
+            act_out.push_str(&format!(
+                "INTERLOCUTOR\t{}\t{}\t{}\t{:.2}\t{}\t{}\n",
+                sanitize_tsv_field(name),
+                prof.interactions_count,
+                prof.last_seen_ms,
+                prof.pad_sentiment[0],
+                prof.quarantined,
+                top_names.join(", ")
+            ));
+        }
+
+        let mut st_out = String::from("# FORMAT euglena_staging v2\n# STAGED_CONCEPT\tsurface\tpos\tnoise\tmentions\tfirst_ts\tlast_ts\tpromoted\tspeakers\n");
+        for c in self.staging.concepts.values() {
+            let surf = self.codec.decode(c.concept_id).unwrap_or("?");
+            let sp: Vec<&str> = c.speakers.iter().filter_map(|id| self.codec.decode(*id)).collect();
+            st_out.push_str(&format!(
+                "STAGED_CONCEPT\t{}\t{:?}\t{:.2}\t{}\t{}\t{}\t{}\t{}\n",
+                sanitize_tsv_field(surf),
+                PartOfSpeech::from_index(c.pos.argmax()),
+                c.noise_score,
+                c.mentions,
+                c.first_ts_ms,
+                c.last_ts_ms,
+                c.promoted,
+                sp.join(",")
+            ));
+        }
+        for e in self.staging.edges.values() {
+            let s = self.codec.decode(e.src).unwrap_or("?");
+            let r = self.codec.decode(e.rel).unwrap_or("rel");
+            let d = self.codec.decode(e.dst).unwrap_or("?");
+            let sp: Vec<&str> = e.speakers.iter().filter_map(|id| self.codec.decode(*id)).collect();
+            st_out.push_str(&format!(
+                "STAGED_EDGE\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                sanitize_tsv_field(s),
+                sanitize_tsv_field(r),
+                sanitize_tsv_field(d),
+                e.mentions,
+                e.first_ts_ms,
+                e.last_ts_ms,
+                e.promoted,
+                sp.join(",")
+            ));
+        }
+
+        StateRenderBuffers {
+            dictionary_state: dict_out,
+            thoughts: th_out,
+            impressions: imp_out,
+            sentiments: sent_out,
+            interlocutors: act_out,
+            staging: st_out,
+        }
+    }
+
+    pub fn save_all_state(&self, workspace_root: &Path) -> Result<(), String> {
+        self.render_all_state().write_atomic(workspace_root)
+    }
+}
+
+pub fn spawn_self_analysis_thread(
+    brain: Arc<RwLock<EuglenaBrain>>,
+    workspace_root: PathBuf,
+    interval_ms: u64,
+) -> thread::JoinHandle<()> {
+    thread::Builder::new()
+        .name("euglena-self-analysis".to_string())
+        .spawn(move || {
+            let step_ms = 100u64;
+            let mut waited_ms = 0u64;
+            while !STOP_REQUESTED.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(step_ms));
+                waited_ms += step_ms;
+                if waited_ms < interval_ms {
+                    continue;
+                }
+                waited_ms = 0;
+                if !brain.read().map(|g| g.dirty_for_analysis).unwrap_or(false) {
+                    continue;
+                }
+                let rendered_opt = if let Ok(mut guard) = brain.write() {
+                    if guard.dirty_for_analysis {
+                        let insights = guard.run_self_analysis_cycle();
+                        Some((insights, guard.render_all_state()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((insights, rendered)) = rendered_opt {
+                    let _ = rendered.write_atomic(&workspace_root);
+                    println!("[euglena:reflect] synthesized {insights} innerworld metrics");
+                }
+            }
+        })
+        .expect("spawn self-analysis thread")
+}
+
+pub fn scan_dir_into(brain: &mut EuglenaBrain, dir: &Path) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() && !is_ignored_path(&p) {
+                scan_dir_into(brain, &p);
+            } else if p.is_file() && !is_ignored_path(&p) {
+                if let Ok(out) = brain.ingest_file(&p) {
+                    println!("[euglena] init {}: {:?}", p.display(), out);
+                }
+            }
+        }
+    }
+}
+
+pub fn watch_folder(dir: &Path, workspace_root: &Path) -> Result<(), String> {
+    install_signal_handlers();
+    let mut initial = EuglenaBrain::with_workspace(workspace_root);
+    let mut watcher = InotifyWatcher::new(dir)?;
+    let mut sleeper = AdaptiveSleeper::new(250, 30_000);
+
+    scan_dir_into(&mut initial, dir);
+    let _ = initial.run_self_analysis_cycle();
+    let _ = initial.save_all_state(workspace_root);
+    let init_files = initial.files.len();
+    let tools_active = initial.tools.active_tool_names();
+
+    let brain = Arc::new(RwLock::new(initial));
+    let analyzer = spawn_self_analysis_thread(Arc::clone(&brain), workspace_root.to_path_buf(), 2_000);
+
+    println!(
+        "[euglena] watching {} ({} initial files), sleep=[{}..{}ms], tools={tools_active:?}",
+        dir.display(),
+        init_files,
+        sleeper.min_ms,
+        sleeper.max_ms
+    );
+
+    while !STOP_REQUESTED.load(Ordering::Relaxed) {
+        let events = watcher.wait_events(sleeper.current_ms.min(i32::MAX as u64) as i32);
+        if events.is_empty() {
+            sleeper.on_idle_cycle();
+            println!(
+                "[euglena] state={:?} next_sleep={}ms (idle_cycles={})",
+                sleeper.state, sleeper.current_ms, sleeper.idle_cycles
+            );
+            continue;
+        }
+        sleeper.on_event_wake();
+        let unique: BTreeSet<PathBuf> = events.into_iter().collect();
+        let rendered_opt = if let Ok(mut guard) = brain.write() {
+            for p in unique {
+                match guard.ingest_file(&p) {
+                    Ok(out) => println!("[euglena] wake on {}: {:?}", p.display(), out),
+                    Err(e) => eprintln!("[euglena] error {}: {e}", p.display()),
+                }
+            }
+            Some(guard.render_all_state())
+        } else {
+            None
+        };
+        if let Some(rendered) = rendered_opt {
+            let _ = rendered.write_atomic(workspace_root);
+        }
+    }
+    let _ = analyzer.join();
+    Ok(())
+}
+
+pub fn interact_loop(dir: &Path, workspace_root: &Path, initial_speaker: &str) -> Result<(), String> {
+    install_signal_handlers();
+    let mut initial = EuglenaBrain::with_workspace(workspace_root);
+    scan_dir_into(&mut initial, dir);
+    let _ = initial.run_self_analysis_cycle();
+    let _ = initial.save_all_state(workspace_root);
+    let active_tools = initial.tools.active_tool_names();
+
+    let brain = Arc::new(RwLock::new(initial));
+    let analyzer = spawn_self_analysis_thread(Arc::clone(&brain), workspace_root.to_path_buf(), 2_000);
+    let interactions_log = workspace_root.join("interactions").join("interactions.tsv");
+    let mut speaker = initial_speaker.to_string();
+
+    println!(
+        "[euglena] interactive mode | speaker={speaker} | tools={active_tools:?} | commands: /speaker <name>, /tools <term>, /analyze, /stats, /staging, /rollback <name>, /quit"
+    );
+    let stdin = std::io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut line = String::new();
+    while !STOP_REQUESTED.load(Ordering::Relaxed) {
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "/quit" || trimmed == "/exit" {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/speaker ").or_else(|| trimmed.strip_prefix("/interlocutor ")) {
+            speaker = rest.trim().to_string();
+            println!("[euglena] active interlocutor -> {speaker}");
+            continue;
+        }
+        if let Some(term) = trimmed.strip_prefix("/tools ") {
+            let res = if let Ok(mut guard) = brain.write() {
+                guard.probe_workspace_tools(term)
+            } else {
+                Vec::new()
+            };
+            println!("[euglena] tool probe `{term}` -> {res:?}");
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/rollback ") {
+            let rendered_opt = if let Ok(mut guard) = brain.write() {
+                let removed = guard.rollback_interlocutor(rest);
+                println!("[euglena] quarantined `{}` (purged {removed} staged entries)", rest.trim());
+                Some(guard.render_all_state())
+            } else {
+                None
+            };
+            if let Some(rendered) = rendered_opt {
+                let _ = rendered.write_atomic(workspace_root);
+            }
+            continue;
+        }
+        if trimmed == "/analyze" {
+            let rendered_opt = if let Ok(mut guard) = brain.write() {
+                let c = guard.run_self_analysis_cycle();
+                Some((c, guard.render_all_state()))
+            } else {
+                None
+            };
+            if let Some((c, rendered)) = rendered_opt {
+                let _ = rendered.write_atomic(workspace_root);
+                println!("[euglena] self-analysis ran ({c} metrics)");
+            }
+            continue;
+        }
+        if trimmed == "/staging" {
+            if let Ok(guard) = brain.read() {
+                println!(
+                    "[euglena] staged_concepts={} staged_edges={} quarantined_actors={}",
+                    guard.staging.concepts.len(),
+                    guard.staging.edges.len(),
+                    guard.actors.values().filter(|p| p.quarantined).count()
+                );
+            }
+            continue;
+        }
+        if trimmed == "/stats" {
+            if let Ok(guard) = brain.read() {
+                println!(
+                    "[euglena] files={} concepts={} edges={} staged={} interactions={} surprise={:.3} affect=({:.2},{:.2},{:.2})",
+                    guard.files.len(),
+                    guard.manifold.concepts.len(),
+                    guard.manifold.edges.len(),
+                    guard.staging.concepts.len() + guard.staging.edges.len(),
+                    guard.interactions.len(),
+                    guard.observer.last_surprise,
+                    guard.affect.valence,
+                    guard.affect.arousal,
+                    guard.affect.dominance
+                );
+            }
+            continue;
+        }
+        let post_turn = if let Ok(mut guard) = brain.write() {
+            let reply = guard.ask_as(&speaker, trimmed, None);
+            let rec = guard.interactions.last().cloned();
+            let sp_id = guard.codec.intern_actor(&speaker);
+            let sp_lbl = guard.codec.decode(sp_id).unwrap_or("user").to_string();
+            let rendered = guard.render_all_state();
+            Some((reply, rec, sp_lbl, guard.interactions.len(), rendered))
+        } else {
+            None
+        };
+        if let Some((reply, rec_opt, sp_lbl, total_cnt, rendered)) = post_turn {
+            if let Some(rec) = rec_opt {
+                let _ = EuglenaBrain::append_interaction_tsv(&interactions_log, &sp_lbl, &rec);
+            }
+            if total_cnt > 2048 {
+                if let Ok(guard) = brain.read() {
+                    let _ = guard.compact_interactions_tsv(&interactions_log, 2048);
+                }
+            }
+            let _ = rendered.write_atomic(workspace_root);
+            println!("[{speaker}] -> {reply}");
+        }
+    }
+    STOP_REQUESTED.store(true, Ordering::Relaxed);
+    let _ = analyzer.join();
+    Ok(())
+}
+
+pub fn infer_workspace_root(dir: &Path) -> PathBuf {
+    let is_ws = |p: &Path| {
+        p.join("adn").exists() || p.join("outsideworld").exists() || p.join("interactions").exists()
+    };
+    if is_ws(dir) {
+        return dir.to_path_buf();
+    }
+    if let Some(p1) = dir.parent() {
+        if is_ws(p1) {
+            return p1.to_path_buf();
+        }
+        if let Some(p2) = p1.parent() {
+            if is_ws(p2) {
+                return p2.to_path_buf();
+            }
+        }
+    }
+    dir.to_path_buf()
+}
+
+pub fn cli_main() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(|s| s.as_str()) {
+        Some("watch") => {
+            let dir = PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("sensors/inbox"));
+            let ws = args.get(3).map(PathBuf::from).unwrap_or_else(|| infer_workspace_root(&dir));
+            if let Err(e) = watch_folder(&dir, &ws) {
+                eprintln!("euglena watch error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("interact") => {
+            let mut speaker = "user".to_string();
+            let mut pos_args = Vec::new();
+            let mut i = 2usize;
+            while i < args.len() {
+                if (args[i] == "--speaker" || args[i] == "--interlocutor") && i + 1 < args.len() {
+                    speaker = args[i + 1].clone();
+                    i += 2;
+                } else {
+                    pos_args.push(args[i].clone());
+                    i += 1;
+                }
+            }
+            let dir = PathBuf::from(pos_args.first().map(|s| s.as_str()).unwrap_or("sensors/inbox"));
+            let ws = pos_args.get(1).map(PathBuf::from).unwrap_or_else(|| infer_workspace_root(&dir));
+            if let Err(e) = interact_loop(&dir, &ws, &speaker) {
+                eprintln!("euglena interact error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("tools") if args.len() >= 3 => {
+            let ws = PathBuf::from(args.get(3).map(|s| s.as_str()).unwrap_or("."));
+            let mut brain = EuglenaBrain::with_workspace(&ws);
+            let active = brain.tools.active_tool_names();
+            let found = brain.probe_workspace_tools(&args[2]);
+            println!("active_tools={active:?}\nobservations={found:?}");
+        }
+        Some("compare") if args.len() >= 4 => {
+            let ws = PathBuf::from(args.get(4).map(|s| s.as_str()).unwrap_or("."));
+            let mut brain = EuglenaBrain::with_workspace(&ws);
+            brain.ingest_file(Path::new(&args[2])).unwrap();
+            brain.ingest_file(Path::new(&args[3])).unwrap();
+            let (v, g, same) = brain.compare_meaning(&args[2], &args[3]).unwrap();
+            println!("vector_sim={v:.3} graph_sim={g:.3} same_meaning={same}");
+        }
+        Some("ask") if args.len() >= 4 => {
+            let dir = PathBuf::from(&args[2]);
+            let mut speaker = "user".to_string();
+            let mut ws_override: Option<PathBuf> = None;
+            let mut q_parts = Vec::new();
+            let mut i = 3usize;
+            while i < args.len() {
+                if (args[i] == "--speaker" || args[i] == "--interlocutor") && i + 1 < args.len() {
+                    speaker = args[i + 1].clone();
+                    i += 2;
+                } else if args[i] == "--workspace" && i + 1 < args.len() {
+                    ws_override = Some(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                } else {
+                    q_parts.push(args[i].clone());
+                    i += 1;
+                }
+            }
+            let ws = ws_override.unwrap_or_else(|| infer_workspace_root(&dir));
+            let mut brain = EuglenaBrain::with_workspace(&ws);
+            scan_dir_into(&mut brain, &dir);
+            let log_path = ws.join("interactions").join("interactions.tsv");
+            let reply = brain.ask_as(&speaker, &q_parts.join(" "), Some(&log_path));
+            let _ = brain.run_self_analysis_cycle();
+            let _ = brain.save_all_state(&ws);
+            println!("{reply}");
+        }
+        _ => {
+            eprintln!("Usage:\n  euglena watch <dir> [workspace_root]\n  euglena interact [dir] [workspace_root] [--speaker <name>]\n  euglena tools <term> [workspace_root]\n  euglena compare <file_a> <file_b> [workspace_root]\n  euglena ask <dir> [--speaker <name>] [--workspace <root>] <question>");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math_model::PosSimplex;
+
+    #[test]
+    fn pure_math_transe_surprise_decay_and_moral_boundary() {
+        let mut manifold = KnowledgeManifold::default();
+        let s: ConceptId = 101;
+        let r: RelationId = 202;
+        let o: ConceptId = 303;
+        manifold.concepts.insert(
+            s,
+            NumericConcept { id: s, pos: PosSimplex::one_hot(0), grounding: 1.0, vec: Vec64::from_seed(s, 1.0), frequency: 1, last_ts_ms: 1000 },
+        );
+        manifold.concepts.insert(
+            o,
+            NumericConcept { id: o, pos: PosSimplex::one_hot(0), grounding: 1.0, vec: Vec64::from_seed(o, 1.0), frequency: 1, last_ts_ms: 1000 },
+        );
+        manifold.insert_edge(s, r, o, 0.9, 0.5, 1_000);
+        let pl = manifold.transe_plausibility(s, r, o);
+        assert!(pl > 0.0, "TransE shift should move s + m_r toward o: {pl}");
+
+        // Asymmetric forgetting removes unreinforced low-grounding edges, preserves canonical edges
+        let can_r: RelationId = 203;
+        manifold.insert_edge(s, can_r, o, 0.9, 1.0, 1_000);
+        let pruned = manifold.apply_forgetting(1_000 + 20_000_000, 1_000_000.0, 0.05);
+        assert_eq!(pruned, 1);
+        assert!(manifold.edges.contains_key(&(s, can_r, o)));
+
+        let mut obs = PredictiveObserver::default();
+        let (_, surp1, _) = obs.observe(&Vec64::from_seed(s, 1.0), 0.1);
+        let (_, surp2, _) = obs.observe(&Vec64::from_seed(o, 1.0), 0.1);
+        assert!(surp1 >= 0.0 && surp2 > 0.1);
+
+        let morals = TemperamentAndMorals::default();
+        assert!(morals.violates(0.95, 0.50, 0.50));
+        assert!(!morals.violates(0.05, 0.0, 0.0));
+    }
+
+    #[test]
+    fn adn_composition_blocking_and_world_ontology() {
+        let root = if Path::new("outsideworld").exists() {
+            Path::new(".")
+        } else {
+            Path::new("inoffensive-ugly-brain")
+        };
+        let mut brain = EuglenaBrain::with_workspace(root);
+        let fire_id = brain.lookup_concept_id("fire").unwrap();
+        assert!(brain.manifold.concepts[&fire_id].grounding >= 0.99);
+
+        brain
+            .ingest_content("bio.txt", FileInterpreter::KnownRagText { format: "txt".into() }, "Pre conscience wakes awareness.")
+            .unwrap();
+        assert!(brain.lookup_concept_id("preconscience").is_some());
+
+        brain
+            .ingest_content("bad.txt", FileInterpreter::KnownRagText { format: "txt".into() }, "Pre table fails logic.")
+            .unwrap();
+        assert!(brain.thoughts.iter().any(|t| t.kind_code == thought_code::ADN_BLOCK));
+    }
+
+    #[test]
+    fn diff_rag_and_semantic_equality_work_with_numeric_core() {
+        let mut brain = EuglenaBrain::new();
+        let r1 = brain
+            .ingest_content("notes.md", FileInterpreter::KnownRagText { format: "md".into() }, "Neural network extracts concepts.")
+            .unwrap();
+        assert!(matches!(r1, IngestOutcome::Added { revision: 1, .. }));
+        assert_eq!(
+            brain.ingest_content("notes.md", FileInterpreter::KnownRagText { format: "md".into() }, "Neural network extracts concepts.").unwrap(),
+            IngestOutcome::UnchangedDuplicate
+        );
+        let r3 = brain
+            .ingest_content("notes.md", FileInterpreter::KnownRagText { format: "md".into() }, "Operating system writes events.")
+            .unwrap();
+        assert!(matches!(r3, IngestOutcome::DeltaStored { revision: 2, added_clauses: 1, removed_clauses: 1, .. }));
+
+        brain.ingest_content("a.txt", FileInterpreter::KnownRagText { format: "txt".into() }, "Elena rel=\"aunt, sister\" connects artificial intelligence.").unwrap();
+        brain.ingest_content("b.txt", FileInterpreter::KnownRagText { format: "txt".into() }, "Elena rel=\"sister, aunt\" connects artificial intelligence.").unwrap();
+        let (v, g, same) = brain.compare_meaning("a.txt", "b.txt").unwrap();
+        assert!(v > 0.99 && g > 0.99 && same, "v={v} g={g}");
+    }
+
+    #[test]
+    fn deterministic_ids_atomic_persistence_and_staged_corroboration() {
+        let ws = PathBuf::from("/tmp/euglena_mod_m12");
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+
+        let mut brain = EuglenaBrain::new();
+        let fire1 = brain.register_concept_numeric("fire", PartOfSpeech::Noun, GROUND_CANONICAL, 10);
+        brain.ingest_content("mem.txt", FileInterpreter::KnownRagText { format: "txt".into() }, "Conscience integrates memory and sensations.").unwrap();
+
+        // Alice introduces `epigenetics` -> staged only
+        let a1 = brain.ask_as("Alice", "How does epigenetics guide memory?", Some(&ws.join("interactions/interactions.tsv")));
+        assert!(a1.contains("mem.txt"));
+        assert!(brain.lookup_concept_id("epigenetics").is_none());
+
+        // Mallory floods noise -> quarantined, cannot corroborate
+        brain.ask_as("mallory", "Fire freezes basalt.", Some(&ws.join("interactions/interactions.tsv")));
+        brain.ask_as("mallory", "xkq9z brrr44 qz9x1 m99k2", Some(&ws.join("interactions/interactions.tsv")));
+        let mallory_id = canonical_id(b"a:", "mallory");
+        assert!(brain.actors[&mallory_id].quarantined);
+        assert!(brain.lookup_concept_id("basalt").is_none());
+        brain.rollback_interlocutor("mallory");
+
+        // Save snapshot cleanly, reload fresh workspace, then Carol corroborates `epigenetics`
+        brain.save_all_state(&ws).unwrap();
+        let mut hydrated = EuglenaBrain::with_workspace(&ws);
+        assert_eq!(hydrated.lookup_concept_id("fire"), Some(fire1));
+        assert!(hydrated.staging.concepts.contains_key(&canonical_id(b"c:", "epigenetics")));
+        let recall = hydrated.ask_as("carol", "What did epigenetics guide?", None);
+        assert!(recall.contains("with=alice") || hydrated.lookup_concept_id("epigenetics").is_some());
+        assert!(hydrated.lookup_concept_id("epigenetics").is_some());
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn background_reflection_and_workspace_tools_work_cleanly() {
+        let ws = PathBuf::from("/tmp/euglena_mod_tools");
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+
+        let mut initial = EuglenaBrain::new();
+        initial.tools = ToolRegistry::discover(Path::new("."));
+        let obs = initial.probe_workspace_tools("ls");
+        assert!(obs.iter().any(|s| s.contains("man-pages")) || initial.tools.active_tool_names().is_empty() == false);
+
+        initial.ingest_content("g.md", FileInterpreter::KnownRagText { format: "md".into() }, "Awareness harmonizes curiosity.").unwrap();
+        initial.ask_as("alice", "Thanks, how does curiosity work?", None);
+        initial.ask_as("alice", "Why does awareness grow?", None);
+
+        STOP_REQUESTED.store(false, Ordering::Relaxed);
+        let brain = Arc::new(RwLock::new(initial));
+        let handle = spawn_self_analysis_thread(Arc::clone(&brain), ws.clone(), 120);
+        for _ in 0..15 {
+            thread::sleep(Duration::from_millis(100));
+            if ws.join("innerworld").join("sentiments.tsv").exists() {
+                break;
+            }
+        }
+        STOP_REQUESTED.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        assert!(ws.join("innerworld").join("dictionary_state.tsv").exists());
+        assert!(ws.join("innerworld").join("sentiments.tsv").exists());
+        assert!(ws.join("innerworld").join("staging.tsv").exists());
+        STOP_REQUESTED.store(false, Ordering::Relaxed);
+        let _ = fs::remove_dir_all(&ws);
+    }
+}

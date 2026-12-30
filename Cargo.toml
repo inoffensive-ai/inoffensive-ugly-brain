@@ -1,0 +1,15 @@
+[package]
+name = "ugly_brain"
+version = "0.2.0"
+edition = "2021"
+description = "Mathematical cognitive core, DNA semantic codec, quarantined staging, and workspace tool bridges for euglena (pure Rust std)."
+
+[lib]
+name = "ugly_brain"
+path = "src/lib.rs"
+
+[[bin]]
+name = "euglena"
+path = "src/bin/euglena.rs"
+
+[dependencies]

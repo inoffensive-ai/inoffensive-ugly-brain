@@ -52,7 +52,8 @@
 | [innerworld/](./innerworld/README.md) | Internal thoughts, holistic impressions, enduring sentiments, interlocutor profiles, noise quarantine, and dictionary snapshot |
 | [interactions/](./interactions/README.md) | Timestamped interlocutor-tagged dialogue log (`interactions.tsv`) feeding live learning and rapport |
 | [sensors/](./sensors/README.md) | Sensory input folder (`sensors/inbox/`) watched via `inotify` for arriving files |
-| [euglena.rs](./euglena.rs) | Pure-Rust `std` adaptive folder organism: `inotify` wakeup, background self-analysis thread, interlocutor interactions, Vector+Graph dictionary, `adn` rules & diff RAG |
+| [Cargo.toml](./Cargo.toml) + [src/](./src/lib.rs) | Reusable pure-Rust `std` crate (`ugly_brain`): pure numeric `math_model`, `codec`, `adn`, `staging`, `sensor`, `persistence`, workspace `tools` (`man-pages`, `agent-browser`, `linux-kb`, `file`), and `brain` (`euglena` CLI) |
+| [euglena.rs](./euglena.rs) | Standalone `rustc` CLI wrapper over [src/lib.rs](./src/lib.rs) |
 
 ---
 
