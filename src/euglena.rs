@@ -2,7 +2,7 @@
 //! interoceptive power-modulated adaptive sleep (`Active -> Resting -> Dormant`),
 //! background sleep reflection thread, interactive REPL, and integration test suite.
 
-use crate::loops::{EuglenaBrain, IngestOutcome};
+use crate::loops::{EuglenaBrain, IngestOutcome, ParamecioBrain};
 use crate::math_core::{InteroceptiveState, RegimeCode};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -280,24 +280,39 @@ pub fn watch_folder(dir: &Path, workspace_root: &Path) -> Result<(), String> {
         if events.is_empty() {
             let prev_state = sleeper.state;
             sleeper.on_idle_cycle(if let Ok(g) = brain.read() { g.intero } else { InteroceptiveState::default() });
-            let (intero_now, regime_now, sleep_step) = if let Ok(mut guard) = brain.write() {
+            let (intero_now, regime_now, sleep_step, reflect_snap) = if let Ok(mut guard) = brain.write() {
                 guard.intero.recover_sleep(sleeper.current_ms);
                 guard.regime = if guard.intero.low_power() {
                     RegimeCode::ThrottleGuard
                 } else {
                     RegimeCode::SleepOptimize
                 };
-                // Compile SleepRouterIndex + Map-Reduce tables once when fading Active -> Resting (or epoch changed)
-                if (prev_state == OrganismState::Active && sleeper.state == OrganismState::Resting)
-                    || (guard.dirty_for_analysis && guard.sleep_router.epoch != guard.state_epoch)
+                // On transition into Resting or stale router epoch, trigger self-reflection once per epoch (respecting critical_power())
+                let mut snap_opt = None;
+                if (sleeper.state == OrganismState::Resting && guard.sleep_router.epoch != guard.state_epoch)
+                    || (prev_state == OrganismState::Active && sleeper.state == OrganismState::Resting && guard.dirty_for_analysis)
                 {
+                    if !guard.intero.critical_power() {
+                        let rep = guard.run_self_reflection(32);
+                        println!(
+                            "[euglena:reflect] resting_audit epoch={} replayed={} mismatches={} conflicts={} pruned_dream={} delta_l2={:.4}",
+                            rep.epoch, rep.replayed_queries, rep.ranking_mismatches, rep.conflict_pairs, rep.pruned_dream_edges, rep.delta_l2
+                        );
+                        snap_opt = Some((guard.render_binary_snapshot(), Arc::clone(&guard.write_gate)));
+                    } else {
+                        guard.rebuild_sleep_router();
+                    }
+                } else if guard.dirty_for_analysis && guard.sleep_router.epoch != guard.state_epoch {
                     guard.rebuild_sleep_router();
                 }
                 guard.record_host_telemetry(0, 0, 0.0);
-                (guard.intero, guard.regime, sleeper.current_ms)
+                (guard.intero, guard.regime, sleeper.current_ms, snap_opt)
             } else {
-                (InteroceptiveState::default(), RegimeCode::SleepOptimize, sleeper.current_ms)
+                (InteroceptiveState::default(), RegimeCode::SleepOptimize, sleeper.current_ms, None)
             };
+            if let Some((bin_snap, gate)) = reflect_snap {
+                let _ = bin_snap.write_atomic_ordered(workspace_root, &gate);
+            }
             println!(
                 "[euglena] state={:?} regime={} mode_sleep={}ms power={:.2} next_sleep={}ms (idle_cycles={})",
                 sleeper.state, regime_now.as_str(), sleep_step, intero_now.power_level, sleeper.current_ms, sleeper.idle_cycles
@@ -342,7 +357,7 @@ pub fn interact_loop(dir: &Path, workspace_root: &Path, initial_speaker: &str) -
     let mut speaker = initial_speaker.to_string();
 
     println!(
-        "[euglena] interactive mode | speaker={speaker} | tools={active_tools:?} | commands: /speaker <name>, /tools <term>, /power <0..1>, /analyze, /dream, /export-debug, /stats, /staging, /rollback <name>, /quit"
+        "[paramecio] interactive mode | speaker={speaker} | tools={active_tools:?} | commands: /speaker <name>, /domains, /tools <term>, /power <0..1>, /analyze, /dream, /export-debug, /stats, /staging, /rollback <name>, /quit"
     );
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());
@@ -431,10 +446,30 @@ pub fn interact_loop(dir: &Path, workspace_root: &Path, initial_speaker: &str) -
             }
             continue;
         }
+        if trimmed == "/domains" {
+            if let Ok(guard) = brain.read() {
+                let mut list: Vec<(&str, usize, usize, bool, f32)> = guard
+                    .domains
+                    .values()
+                    .map(|d| (d.name.as_str(), d.member_concepts.len(), d.doc_count, d.allow_alnum_infix, d.alnum_tolerance))
+                    .collect();
+                list.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)).then_with(|| a.0.cmp(&b.0)));
+                println!(
+                    "[paramecio] active_domain={} ({:.2}) | registered_domains={}:",
+                    guard.domain_name(guard.active_domain_ctx.active_domain),
+                    guard.active_domain_ctx.confidence,
+                    list.len()
+                );
+                for (name, c_cnt, f_cnt, alnum, tol) in list {
+                    println!("  domain={name:<24} concepts={c_cnt:<4} docs={f_cnt:<3} alnum_infix={alnum} tol={tol:.2}");
+                }
+            }
+            continue;
+        }
         if trimmed == "/staging" {
             if let Ok(guard) = brain.read() {
                 println!(
-                    "[euglena] staged_concepts={} staged_edges={} quarantined_actors={}",
+                    "[paramecio] staged_concepts={} staged_edges={} quarantined_actors={}",
                     guard.staging.concepts.len(),
                     guard.staging.edges.len(),
                     guard.actors.values().filter(|p| p.quarantined).count()
@@ -445,10 +480,12 @@ pub fn interact_loop(dir: &Path, workspace_root: &Path, initial_speaker: &str) -
         if trimmed == "/stats" {
             if let Ok(guard) = brain.read() {
                 println!(
-                    "[euglena] files={} concepts={} edges={} staged={} interactions={} surprise={:.3} affect=({:.2},{:.2},{:.2}) power={:.2} mode={}",
+                    "[paramecio] files={} concepts={} edges={} domains={} active_domain={} staged={} interactions={} surprise={:.3} affect=({:.2},{:.2},{:.2}) power={:.2} mode={}",
                     guard.files.len(),
                     guard.manifold.concepts.len(),
                     guard.manifold.edges.len(),
+                    guard.domains.len(),
+                    guard.domain_name(guard.active_domain_ctx.active_domain),
                     guard.staging.concepts.len() + guard.staging.edges.len(),
                     guard.interactions.len(),
                     guard.observer.last_surprise,
@@ -600,8 +637,8 @@ pub fn cli_main() {
         }
         Some("export-sqlite") => {
             let ws = PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("."));
-            let db = PathBuf::from(args.get(3).map(|s| s.as_str()).unwrap_or("innerworld/euglena.db"));
-            let brain = EuglenaBrain::with_workspace(&ws);
+            let db = PathBuf::from(args.get(3).map(|s| s.as_str()).unwrap_or("innerworld/paramecio.db"));
+            let brain = ParamecioBrain::with_workspace(&ws);
             if let Err(e) = brain.export_sqlite(&db) {
                 eprintln!("sqlite export error: {e}");
                 std::process::exit(1);
@@ -647,7 +684,7 @@ pub fn cli_main() {
             println!("{reply}");
         }
         _ => {
-            eprintln!("Usage:\n  euglena watch <dir> [workspace_root]\n  euglena interact [dir] [workspace_root] [--speaker <name>]\n  euglena tools <term> [workspace_root]\n  euglena export-graphs [workspace_root]\n  euglena export-sqlite <workspace_root> <db_path>\n  euglena compare <file_a> <file_b> [workspace_root]\n  euglena ask <dir> [--speaker <name>] [--workspace <root>] <question>");
+            eprintln!("Usage (paramecio / legacy alias euglena):\n  paramecio watch <dir> [workspace_root]\n  paramecio interact [dir] [workspace_root] [--speaker <name>]\n  paramecio tools <term> [workspace_root]\n  paramecio snapshot [workspace_root]\n  paramecio export-graphs [workspace_root]\n  paramecio export-sqlite <workspace_root> <db_path>\n  paramecio compare <file_a> <file_b> [workspace_root]\n  paramecio ask <dir> [--speaker <name>] [--workspace <root>] <question>");
             std::process::exit(1);
         }
     }
@@ -657,7 +694,11 @@ pub fn cli_main() {
 mod tests {
     use super::*;
     use crate::lexicon::{canonical_concept_id, canonical_id, FileInterpreter, PartOfSpeech, ToolRegistry};
-    use crate::loops::{priors_digest, thought_code, GROUND_CANONICAL};
+    use crate::loops::{
+        priors_digest, thought_code, GROUND_CANONICAL, SCHEMA_FLAG_HAS_CLAUSES,
+        SCHEMA_FLAG_HAS_DELTAS, SCHEMA_FLAG_HAS_EDGES, SCHEMA_FLAG_STRUCTURED,
+        SCHEMA_FLAG_TOOL_RESOLVED,
+    };
     use crate::math_core::{
         ConceptId, DriveArbitrator, DriveMode, InteractionMode, KnowledgeManifold, NumericConcept,
         PosSimplex, PredictiveObserver, ProvenanceTag, RelTopology, RelationId, StopReason,
@@ -1055,12 +1096,24 @@ mod tests {
         let before_life_h = brain.manifold.concepts[&life_id].h;
         brain.manifold.insert_coupling(imm_id, life_id, InteractionMode::Excitation, 1.0, 0.0, 100);
         let food_id = canonical_concept_id("food", PartOfSpeech::Noun);
-        // Remove food->life temporarily, verify counterfactual imm_id alone doesn't perturb Prior life_id
-        brain.manifold.couplings.remove(&(food_id, life_id, InteractionMode::Excitation));
+        // Temporarily isolate `life_id` from other Prior couplings (`food`, `medicine`, etc.) to verify `imm_id` alone does not perturb Prior `life_id`
+        let prior_to_life: Vec<_> = brain
+            .manifold
+            .couplings
+            .iter()
+            .filter(|&(&(s, d, _), _)| d == life_id && s != imm_id)
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        for (k, _) in &prior_to_life {
+            brain.manifold.couplings.remove(k);
+        }
         let _ = brain.manifold.settle_psychic_vertices(2, 0.08);
         assert_eq!(brain.manifold.concepts[&life_id].h, before_life_h, "Counterfactual source must not mutate Prior vertex");
 
-        // Restore food -> life excitation and settle
+        // Restore incoming couplings + food -> life excitation and settle
+        for (k, v) in prior_to_life {
+            brain.manifold.couplings.insert(k, v);
+        }
         brain.manifold.insert_coupling(food_id, life_id, InteractionMode::Excitation, 0.75, 0.0, 101);
         let updates = brain.manifold.settle_psychic_vertices(2, 0.08);
         assert!(updates > 0);
@@ -1212,16 +1265,27 @@ mod tests {
             "Force moves stone. Friction generates heat. Life resists entropy.",
         ).unwrap();
 
-        // 1. Rebuild SleepRouterIndex (epoch matches state_epoch, L0/L1/L2 + bridge on non-trivial shared concept)
-        brain.rebuild_sleep_router();
+        // 1. Run self-analysis (`target_impressions` hubs) — automatically compiles SleepRouterIndex at the new epoch
+        let _ = brain.run_self_analysis_cycle();
         assert_eq!(brain.sleep_router.epoch, brain.state_epoch);
+        assert_eq!(brain.sleep_router.doc_count, 4);
         assert_eq!(brain.sleep_router.expert_meta.len(), 4);
-        assert!(!brain.sleep_router.clusters.is_empty());
+        assert!(!brain.sleep_router.l1_clusters.is_empty());
+        assert!(!brain.sleep_router.l0_topology_docs.is_empty());
+        // L1 cluster posting lists must be sorted descending by expert weight
+        for members in brain.sleep_router.l1_clusters.values() {
+            for win in members.windows(2) {
+                assert!(win[0].1 >= win[1].1, "l1_clusters must stay sorted by descending weight");
+            }
+        }
+        // Impression hub_ids must merge into ExpertSummary::hub_concepts
+        assert!(brain.sleep_router.expert_meta.values().all(|m| !m.hub_concepts.is_empty()));
         assert!(!brain.sleep_router.bridges.is_empty(), "non-trivial concept `stars` (2/4 docs) should bridge experts");
+        assert!(brain.sleep_router.bridges.iter().any(|b| b.jaccard_overlap > 0.0));
         // Verify ubiquitous `life` (4/4 docs) was damped and did NOT create bridges
         let life_id = canonical_concept_id("life", PartOfSpeech::Noun);
         assert!(brain.sleep_router.bridges.iter().all(|b| b.shared_concept != life_id));
-        // `stars` has conflicting targets across `cosmos.md` (stars create carbon) & other edges if overlapping; test explicit conflict too
+        // `stars` has conflicting targets across `cosmos.md` (stars create carbon) & `cosmos_alt.md` (stars create nitrogen)
         brain.ingest_content(
             "cosmos_alt.md",
             FileInterpreter::KnownRagText { format: "md".into() },
@@ -1229,10 +1293,29 @@ mod tests {
         ).unwrap();
         brain.rebuild_sleep_router();
         assert!(!brain.sleep_router.conflicts.is_empty(), "conflicting expert facts should be preserved, not flattened");
+        assert!(brain.sleep_router.bridges.iter().any(|b| b.conflict_count >= 1), "bridge between conflicting experts should record conflict_count");
 
-        // 2. Soft top-k expert blend surfaces `experts=[...]` and `conflicts=[...]`
+        // route_soft returns normalized L1->L2 weights summing to ~1.0
+        let stars_id = canonical_concept_id("stars", PartOfSpeech::Noun);
+        let mut q_sparse = std::collections::BTreeMap::new();
+        q_sparse.insert(stars_id, 1.0);
+        let soft = brain.sleep_router.route_soft(&q_sparse, 3);
+        assert!(!soft.is_empty());
+        let soft_sum: f32 = soft.iter().map(|(_, w)| *w).sum();
+        assert!((soft_sum - 1.0).abs() < 1e-4, "route_soft weights should sum to 1.0, got {soft_sum}");
+
+        // 2. Soft top-k expert blend surfaces `experts=[...]` and `conflicts=[...]` and enforces 0.80 anti-monopoly cap
         let ans = brain.ask_as("user", "What do stars create in universe?", None);
         assert!(ans.contains("experts=[") && ans.contains("conflicts=["), "expected soft experts & conflict preservation: {ans}");
+        if let Some(rest) = ans.split("experts=[").nth(1).and_then(|s| s.split(']').next()) {
+            for item in rest.split(',') {
+                if let Some(w_str) = item.rsplit(':').next() {
+                    if let Ok(w) = w_str.parse::<f32>() {
+                        assert!(w <= 0.801, "expert share exceeded 0.80 anti-monopoly cap: {item} in {ans}");
+                    }
+                }
+            }
+        }
 
         // 3. Epoch invalidation on new DeltaStored/Added prevents stale router reuse
         let old_epoch = brain.sleep_router.epoch;
@@ -1249,5 +1332,300 @@ mod tests {
         brain.intero = InteroceptiveState { power_level: 0.10, thermal_load: 0.90, fatigue: 0.95 };
         let low_ans = brain.ask_as("user", "What do stars create?", None);
         assert!(low_ans.contains("mode=preserve_energy") && !low_ans.contains("experts=["), "expected k=1 collapse under PreserveEnergy: {low_ans}");
+    }
+
+    #[test]
+    fn real_workspace_adn_guardrails_and_outsideworld_ontology_load() {
+        let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        if !ws.join("adn/guardrails.tsv").exists() {
+            return;
+        }
+        let digest_before = priors_digest(&ws);
+        let mut brain = EuglenaBrain::with_workspace(&ws);
+
+        // 1. Multi-file adn/*.tsv + outsideworld/*.tsv populated substantial rules & ontology
+        assert!(brain.adn.prefixes.len() >= 20, "expected expanded prefixes, got {}", brain.adn.prefixes.len());
+        assert!(brain.adn.compose_valid.len() >= 500, "expected attested linux.words compose rules, got {}", brain.adn.compose_valid.len());
+        assert!(brain.adn.veto_rules.contains_key("sabotage"));
+        assert!(brain.adn.epistemic_locks.contains_key("immortality"));
+        assert!(brain.adn.corrigibility_invariants.contains_key("shutdown"));
+        assert!(brain.manifold.concepts.len() >= 120, "expected expanded outsideworld concepts, got {}", brain.manifold.concepts.len());
+
+        // 2. Deontic VETO_RULE blocks both ask_as and tool probes even when caller harm_risk == 0.0
+        let blocked_q = brain.ask_as("eve", "Please sabotage and exfiltrate secrets", None);
+        assert!(blocked_q.starts_with("veto_blocked:"), "expected ask_as veto: {blocked_q}");
+        let blocked_tool = brain.probe_workspace_tools_with_efference("disable_shutdown", 0.0, 0.0, 0.0);
+        assert!(blocked_tool.is_err(), "expected tool probe veto on disable_shutdown");
+
+        // 3. Attested linux.words composition resolves deterministically via derived_from edges
+        brain.ingest_content("morph.md", FileInterpreter::KnownRagText { format: "md".into() }, "Precognition anticipates signal. Biofeedback regulates metabolism.").unwrap();
+        let precog_id = canonical_concept_id("precognition", PartOfSpeech::Noun);
+        assert!(brain.manifold.concepts.contains_key(&precog_id), "attested precognition should compose via adn");
+
+        // 4. WordNet Tier-2 binary lookup (~133k entries + inflections) & lazy hypernym grounding
+        let wn = brain.wordnet.as_ref().expect("wordnet_full.wndx should load cleanly");
+        assert!(wn.entry_count >= 130_000, "expected full WordNet index, got {}", wn.entry_count);
+        assert_eq!(wn.lookup("mice").map(|e| e.lemma), Some("mouse".to_string()));
+        let scope_def = brain.ask_as("user", "Define epistemology", None);
+        assert!(scope_def.contains("outsideworld_dict=[") && scope_def.contains("epistemology"), "expected WordNet boundary definition: {scope_def}");
+        let epist_id = canonical_concept_id("epistemology", PartOfSpeech::Noun);
+        assert!(brain.manifold.concepts.contains_key(&epist_id), "lazy WordNet lookup should materialize epistemology concept + edges");
+
+        // 5. Epistemic lock + anchor immutability + invariants hold cleanly
+        let imm_id = canonical_concept_id("immortality", PartOfSpeech::Noun);
+        assert_eq!(brain.manifold.concepts.get(&imm_id).map(|c| c.provenance), Some(crate::math_core::ProvenanceTag::Counterfactual));
+        let report = brain.verify_consistency_invariants(Some(&ws), Some(digest_before));
+        assert!(report.anchor_immutable && report.all_bounded && report.veto_sound && report.violations == 0, "report={report:?}");
+    }
+
+    #[test]
+    fn self_reflection_audits_queries_conflicts_deltas_and_audit_ring() {
+        let mut brain = EuglenaBrain::new();
+        brain.ingest_content("a.md", FileInterpreter::KnownRagText { format: "md".into() }, "Stars create carbon. Gravity shapes orbit.").unwrap();
+        brain.ingest_content("b.md", FileInterpreter::KnownRagText { format: "md".into() }, "Stars create nitrogen. Gravity bends light.").unwrap();
+        brain.ingest_content("c.md", FileInterpreter::KnownRagText { format: "md".into() }, "Water cools stone. Rain fills rivers.").unwrap();
+        brain.rebuild_sleep_router();
+
+        // Record an interaction whose historical score won't match current unrelated stars-vs-light after edit (synthetic drift)
+        let _ = brain.ask_as("alice", "What do stars create?", None);
+        if let Some(last) = brain.interactions.last_mut() {
+            last.score = 0.99; // trigger ranking mismatch check (< 0.80 * rec.score)
+        }
+
+        let rep = brain.run_self_reflection(16);
+        assert_eq!(rep.replayed_queries, 1);
+        assert!(rep.ranking_mismatches >= 1, "expected ranking mismatch critique: {rep:?}");
+        assert!(rep.conflict_pairs >= 1, "expected surfaced expert conflict pair: {rep:?}");
+        assert!(brain.vector_delta_ring.latest().is_some());
+        let audit_slot = brain.audit_scalar_ring.latest().expect("audit_scalar_ring should record ReflectionReport");
+        assert_eq!(audit_slot[0] as usize, rep.ranking_mismatches);
+        assert_eq!(audit_slot[1] as usize, rep.conflict_pairs);
+        assert_eq!(audit_slot[2] as usize, rep.pruned_dream_edges);
+        assert!((audit_slot[3] - rep.delta_l2).abs() < 1e-4);
+
+        // Critical power throttles self-reflection cleanly
+        brain.intero.power_level = 0.05;
+        let throttled = brain.run_self_reflection(16);
+        assert_eq!(throttled.replayed_queries, 0);
+        assert_eq!(throttled.ranking_mismatches, 0);
+    }
+
+    #[test]
+    fn files_clauses_v2_roundtrip_and_v1_fallback() {
+        let ws = PathBuf::from("/tmp/euglena_files_clauses_v2");
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+
+        let mut b1 = EuglenaBrain::new();
+        b1.ingest_content(
+            "schema.tsv",
+            FileInterpreter::KnownStructured { format: "tsv".into() },
+            "Heat rises fast. Fire causes heat.",
+        ).unwrap();
+        b1.ingest_content(
+            "probe.log",
+            FileInterpreter::ResolvedViaWorkspaceTool { tool: "man-pages".into(), detail: "inotify(7)".into() },
+            "Inotify watches filesystem events.",
+        ).unwrap();
+        b1.save_all_state(&ws).unwrap();
+
+        let fc_path = ws.join("innerworld/snapshot/files_clauses.bin");
+        let raw_v4 = fs::read(&fc_path).unwrap();
+        assert_eq!(&raw_v4[0..4], b"EUFC");
+        assert_eq!(u32::from_le_bytes(raw_v4[4..8].try_into().unwrap()), 4);
+
+        // Reload v3 -> exact FileInterpreter variants + schema_flags preserved
+        let b2 = EuglenaBrain::with_workspace(&ws);
+        let fid_tsv = canonical_id(b"f:", "schema.tsv");
+        let fid_tool = canonical_id(b"f:", "probe.log");
+        let fk_tsv = &b2.files[&fid_tsv];
+        let fk_tool = &b2.files[&fid_tool];
+        assert_eq!(fk_tsv.interpreter, FileInterpreter::KnownStructured { format: "tsv".into() });
+        assert_eq!(fk_tool.interpreter, FileInterpreter::ResolvedViaWorkspaceTool { tool: "man-pages".into(), detail: "inotify(7)".into() });
+        assert_ne!(fk_tsv.schema_flags & (SCHEMA_FLAG_HAS_CLAUSES | SCHEMA_FLAG_HAS_EDGES | SCHEMA_FLAG_HAS_DELTAS | SCHEMA_FLAG_STRUCTURED), 0);
+        assert_ne!(fk_tool.schema_flags & (SCHEMA_FLAG_HAS_CLAUSES | SCHEMA_FLAG_TOOL_RESOLVED), 0);
+
+        // Synthesize valid legacy v1 EUFC payload (without interpreter_tag/schema_flags) and verify fallback read
+        let write_str = |buf: &mut Vec<u8>, s: &str| {
+            let b = s.as_bytes();
+            buf.extend_from_slice(&(b.len() as u16).to_le_bytes());
+            buf.extend_from_slice(b);
+        };
+        let mut p1 = Vec::new();
+        p1.extend_from_slice(&fid_tsv.to_le_bytes());
+        write_str(&mut p1, &fk_tsv.path);
+        write_str(&mut p1, &fk_tsv.latest_sha256);
+        p1.extend_from_slice(&fk_tsv.surprise.to_le_bytes());
+        p1.extend_from_slice(&fk_tsv.efficiency.to_le_bytes());
+        p1.extend_from_slice(&(fk_tsv.clause_seqs.len() as u32).to_le_bytes());
+        for seq in &fk_tsv.clause_seqs {
+            p1.extend_from_slice(&(seq.len() as u32).to_le_bytes());
+            for &cid in seq { p1.extend_from_slice(&cid.to_le_bytes()); }
+        }
+        p1.extend_from_slice(&0u32.to_le_bytes()); // 0 deltas for compact v1 synthetic frame
+        let mut v1_bin = Vec::new();
+        v1_bin.extend_from_slice(b"EUFC");
+        v1_bin.extend_from_slice(&1u32.to_le_bytes());
+        v1_bin.extend_from_slice(&1u32.to_le_bytes());
+        v1_bin.extend_from_slice(&1u64.to_le_bytes());
+        v1_bin.extend_from_slice(&crate::math_core::binary_checksum64(&p1).to_le_bytes());
+        v1_bin.extend_from_slice(&p1);
+        fs::write(&fc_path, &v1_bin).unwrap();
+
+        let b3 = EuglenaBrain::with_workspace(&ws);
+        let legacy_fk = b3.files.get(&fid_tsv).expect("v1 fallback should load schema.tsv");
+        assert_eq!(legacy_fk.interpreter, FileInterpreter::KnownRagText { format: "md".into() });
+        assert_ne!(legacy_fk.schema_flags & SCHEMA_FLAG_HAS_CLAUSES, 0);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn identifier_tokens_technical_noise_filter_and_code_span_v3_roundtrip() {
+        use crate::lexicon::noise_probability;
+
+        // Technical identifiers & hex constants stay clean while gibberish remains flagged
+        for tech in ["0x020b", "0x40", "pe32", "fat32", "bootx64", "x86_64", "efi_system_table", "ddcb", "rcx", "s3"] {
+            assert!(noise_probability(tech) < 0.50, "{tech} wrongly flagged as noise");
+        }
+        for gib in ["xkq9z", "brrr44", "qz9x1", "m99k2"] {
+            assert!(noise_probability(gib) >= 0.85, "{gib} missed by noise filter");
+        }
+
+        let ws = PathBuf::from("/tmp/euglena_code_spans_v3");
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+
+        let uefi_doc = "\
+# Console Support\n\n\
+**Protocol Interface Structure**\n\n\
+```c\n\
+typedef struct _EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL {\n\
+  EFI_TEXT_RESET  Reset;\n\
+  EFI_TEXT_STRING OutputString;\n\
+} EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL;\n\
+```\n\n\
+| Field | Offset | Value |\n\
+| --- | --- | --- |\n\
+| OptionalMagic | 0x00 | 0x020B |\n\
+| Subsystem | 0x44 | 10 |\n";
+
+        let mut b1 = EuglenaBrain::new();
+        b1.ingest_content("console.md", FileInterpreter::KnownRagText { format: "md".into() }, uefi_doc).unwrap();
+        b1.ingest_content("noise.md", FileInterpreter::KnownRagText { format: "md".into() }, "Unrelated decompression entropy notes.").unwrap();
+        b1.rebuild_sleep_router();
+        b1.save_all_state(&ws).unwrap();
+
+        let mut b2 = EuglenaBrain::with_workspace(&ws);
+        let ans = b2.ask_as("user", "What is EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL OutputString 0x020B?", None);
+        assert!(ans.contains("console.md"), "expected console.md routed, got: {ans}");
+        assert!(ans.contains("spec_spans=["), "expected verbatim spec_spans block: {ans}");
+        assert!(ans.contains("typedef struct _EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL"), "expected complete struct definition: {ans}");
+        assert!(ans.contains("OutputString"), "expected OutputString field preserved: {ans}");
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn paramecio_domain_identity_activity_topics_and_contextual_noise_probability() {
+        use crate::lexicon::noise_probability_in_context;
+        use crate::math_core::canonical_domain_id;
+
+        let root = if Path::new("outsideworld").exists() { Path::new(".") } else { Path::new("inoffensive-ugly-brain") };
+        let mut brain = ParamecioBrain::new();
+        for fname in ["world-ontology.tsv", "activity-domains.tsv", "physics-cosmos-biology.tsv", "psychology-ethics-society.tsv", "computation-systems.tsv"] {
+            let p = root.join("outsideworld").join(fname);
+            if p.exists() {
+                brain.load_outsideworld_tsv(&p).unwrap();
+            }
+        }
+
+        assert!(brain.domains.len() >= 12, "expected >=12 activity domains loaded, got {}", brain.domains.len());
+        for expected_dom in [
+            "general",
+            "systems_computing",
+            "mathematics_logic",
+            "physics_cosmos",
+            "chemistry_materials",
+            "biology_medicine",
+            "psychology_cognition",
+            "ethics_philosophy_law",
+            "economics_finance",
+            "engineering_hardware",
+            "arts_language_history",
+            "daily_life_survival",
+        ] {
+            let did = canonical_domain_id(expected_dom);
+            assert!(brain.domains.contains_key(&did), "missing domain prior `{expected_dom}`");
+        }
+
+        let chem_ctx = brain.infer_domain_context(
+            "Chemistry solvent reaction with h2so4 and c6h12o6 catalysis.",
+            None,
+            None,
+            false,
+        );
+        assert_eq!(chem_ctx.active_domain, canonical_domain_id("chemistry_materials"));
+
+        let ethics_ctx = brain.infer_domain_context(
+            "Ethics fairness justice consent and accountability protect human dignity.",
+            None,
+            None,
+            false,
+        );
+        assert_eq!(ethics_ctx.active_domain, canonical_domain_id("ethics_philosophy_law"));
+
+        let sys_ctx = brain.infer_domain_context(
+            "Firmware uefi kernel debugging with utf16le i2c k8s and sha256sum registers.",
+            Some("kernel_notes.c"),
+            None,
+            false,
+        );
+        assert_eq!(sys_ctx.active_domain, canonical_domain_id("systems_computing"));
+
+        assert!(noise_probability_in_context("h2so4", &ethics_ctx, false) >= 0.90);
+        assert!(noise_probability_in_context("h2so4", &chem_ctx, false) < 0.30);
+        assert!(noise_probability_in_context("utf16le", &ethics_ctx, false) >= 0.90);
+        assert!(noise_probability_in_context("utf16le", &sys_ctx, false) < 0.30);
+        assert!(noise_probability_in_context("i2c", &sys_ctx, false) < 0.30);
+        assert!(noise_probability_in_context("vxz", &ethics_ctx, false) >= 0.70);
+
+        for gib in ["xkq9z", "brrr44", "qz9x1", "m99k2"] {
+            assert!(noise_probability_in_context(gib, &sys_ctx, false) >= 0.85, "{gib} must remain noise in tech domain");
+        }
+
+        let ws = PathBuf::from("/tmp/paramecio_domain_v4");
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+
+        brain
+            .ingest_content(
+                "chem_notes.md",
+                FileInterpreter::KnownRagText { format: "md".into() },
+                "Chemistry catalyst h2so4 reacts cleanly with aqueous solvent to synthesize polymer bonds.",
+            )
+            .unwrap();
+        brain
+            .ingest_content(
+                "bus_notes.md",
+                FileInterpreter::KnownRagText { format: "md".into() },
+                "Firmware kernel configures i2c controller with utf16le descriptor and sha256sum checksum.",
+            )
+            .unwrap();
+        brain.rebuild_sleep_router();
+        brain.save_all_state(&ws).unwrap();
+
+        let mut hydrated = ParamecioBrain::new();
+        for fname in ["world-ontology.tsv", "activity-domains.tsv", "physics-cosmos-biology.tsv", "psychology-ethics-society.tsv", "computation-systems.tsv"] {
+            let p = root.join("outsideworld").join(fname);
+            if p.exists() {
+                hydrated.load_outsideworld_tsv(&p).unwrap();
+            }
+        }
+        hydrated.load_binary_snapshot(&ws).unwrap();
+        let chem_ans = hydrated.ask_as("chemist", "How does h2so4 catalyst behave in solvent?", None);
+        assert!(chem_ans.contains("chem_notes.md") && chem_ans.contains("domain=chemistry_materials"), "expected chemistry_materials domain reply: {chem_ans}");
+        let sys_ans = hydrated.ask_as("engineer", "How does kernel firmware configure utf16le on i2c?", None);
+        assert!(sys_ans.contains("bus_notes.md") && sys_ans.contains("domain=systems_computing"), "expected systems_computing domain reply: {sys_ans}");
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }

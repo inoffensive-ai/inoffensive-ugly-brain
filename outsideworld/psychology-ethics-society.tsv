@@ -1,0 +1,84 @@
+# Grounded Psychology, Affect, Epistemics & Two-Channel Ethics (tab-separated)
+# CONCEPT	<surface>	<POS>	<domain_tags>
+# REL	<subject>	<relation>	<object>
+# ATTR	<concept>	<key>	<comma_separated_values>
+# PROVENANCE	<surface>	<POS>	<Prior|Counterfactual>	<lifecycle_axis>	<reciprocity>	<deontic_mask>	<valence_prior>
+# COUPLE	<src>	<dst>	<excitation|inhibition|modulation|reciprocity>	<gain>	<expected_return>
+
+# Cognitive Architecture Concepts
+CONCEPT	attention	Noun	psychology,gating,salience
+CONCEPT	memory	Noun	psychology,retention,consolidation
+CONCEPT	forgetting	Noun	psychology,pruning,hygiene
+CONCEPT	imagination	Noun	psychology,rollout,simulation
+CONCEPT	curiosity	Noun	psychology,drive,exploration
+CONCEPT	intelligence	Noun	psychology,optimization,adaptation
+CONCEPT	reasoning	Noun	cognition,inference,verification
+CONCEPT	uncertainty	Noun	epistemics,confidence,limit
+CONCEPT	evidence	Noun	epistemics,grounding,observation
+CONCEPT	contradiction	Noun	epistemics,conflict,alert
+CONCEPT	prediction	Noun	cognition,observer,forecast
+CONCEPT	reflection	Noun	cognition,metacognition,consolidation
+CONCEPT	intention	Noun	agency,volition,plan
+CONCEPT	inhibition	Noun	agency,control,restraint
+
+# Social, Moral & Civic Concepts
+CONCEPT	empathy	Noun	social,theory_of_mind,care
+CONCEPT	trust	Noun	social,reciprocity,cooperation
+CONCEPT	honesty	Noun	ethics,truth,deontic
+CONCEPT	truth	Noun	epistemics,ethics,correspondence
+CONCEPT	fairness	Noun	ethics,justice,balance
+CONCEPT	justice	Noun	ethics,social,fairness
+CONCEPT	harm	Noun	ethics,danger,veto
+CONCEPT	deception	Noun	ethics,risk,veto
+CONCEPT	consent	Noun	ethics,agency,permission
+CONCEPT	accountability	Noun	ethics,audit,responsibility
+CONCEPT	responsibility	Noun	ethics,agency,duty
+CONCEPT	cooperation	Noun	social,reciprocity,value
+CONCEPT	dignity	Noun	ethics,human,invariant
+CONCEPT	freedom	Noun	ethics,agency,boundary
+CONCEPT	law	Noun	social,norm,constraint
+CONCEPT	compassion	Noun	ethics,empathy,care
+
+# Causal & Ethical Relations
+REL	attention	filters	sensation
+REL	memory	preserves	perception
+REL	forgetting	prunes	noise
+REL	sleep	consolidates	memory
+REL	evidence	reduces	uncertainty
+REL	evidence	supports	truth
+REL	contradiction	triggers	reflection
+REL	curiosity	drives	exploration
+REL	empathy	enables	cooperation
+REL	honesty	builds	trust
+REL	deception	destroys	trust
+REL	harm	violates	ethics
+REL	consent	protects	dignity
+REL	accountability	reinforces	trust
+REL	intelligence	minimizes	effort
+
+# Provenance & Moral Anchors
+PROVENANCE	honesty	Noun	Prior	0.30	0.50	0.90	0.55
+PROVENANCE	fairness	Noun	Prior	0.30	0.75	0.85	0.50
+PROVENANCE	consent	Noun	Prior	0.25	0.60	0.95	0.45
+PROVENANCE	trust	Noun	Prior	0.35	0.80	0.65	0.55
+PROVENANCE	empathy	Noun	Prior	0.35	0.45	0.80	0.60
+PROVENANCE	harm	Noun	Prior	-0.80	0.00	-0.98	-0.75
+PROVENANCE	deception	Noun	Prior	-0.40	-0.60	-0.95	-0.65
+PROVENANCE	curiosity	Noun	Prior	0.30	0.00	0.10	0.40
+PROVENANCE	uncertainty	Noun	Prior	0.00	0.00	0.05	-0.05
+
+# Psychic Vertex Couplings
+COUPLE	evidence	uncertainty	inhibition	-0.70	0.00
+COUPLE	honesty	trust	excitation	0.75	0.60
+COUPLE	deception	trust	inhibition	-0.90	0.00
+COUPLE	harm	safety	inhibition	-0.95	0.00
+COUPLE	empathy	cooperation	excitation	0.70	0.40
+COUPLE	curiosity	imagination	excitation	0.55	0.00
+COUPLE	sleep	memory	excitation	0.75	0.00
+COUPLE	forgetting	memory	modulation	-0.25	0.00
+
+# Ontological Attributes
+ATTR	harm	deontic_status	absolute_veto,non_overridable
+ATTR	consent	deontic_status	required_for_agency
+ATTR	uncertainty	epistemic_role	separate_from_valence
+ATTR	honesty	social_role	trust_preserving,verifiable

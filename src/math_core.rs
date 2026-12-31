@@ -14,6 +14,92 @@ pub const SENSORY_CHANNELS: usize = 6;
 pub type ConceptId = u64;
 pub type RelationId = u64;
 pub type ActorId = u64;
+pub type DomainId = u64;
+
+pub const GENERAL_DOMAIN_NAME: &str = "general";
+
+/// Deterministic FNV-1a canonical identifier for an activity/knowledge domain (matches `canonical_id(b"dom:", name)`).
+pub fn canonical_domain_id(name: &str) -> DomainId {
+    let norm = name
+        .trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in b"dom:" {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    for &b in norm.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// Real-world activity domain (topic) descriptor and lexical syntax profile.
+#[derive(Debug, Clone)]
+pub struct DomainProfile {
+    pub id: DomainId,
+    pub name: String,
+    pub parent_id: Option<DomainId>,
+    pub centroid: Vec64,
+    pub member_concepts: BTreeSet<ConceptId>,
+    pub allow_alnum_infix: bool,
+    pub allow_short_acronyms: bool,
+    pub alnum_tolerance: f32,
+    pub consonant_cluster_tolerance: f32,
+    pub doc_count: usize,
+}
+
+impl Default for DomainProfile {
+    fn default() -> Self {
+        let id = canonical_domain_id(GENERAL_DOMAIN_NAME);
+        Self {
+            id,
+            name: GENERAL_DOMAIN_NAME.to_string(),
+            parent_id: None,
+            centroid: Vec64::from_seed(id, 1.0),
+            member_concepts: BTreeSet::new(),
+            allow_alnum_infix: false,
+            allow_short_acronyms: false,
+            alnum_tolerance: 0.05,
+            consonant_cluster_tolerance: 0.15,
+            doc_count: 0,
+        }
+    }
+}
+
+/// Contextual domain signal passed into `noise_probability_in_context` and ingestion/query evaluation.
+#[derive(Debug, Clone)]
+pub struct DomainNoiseContext {
+    pub active_domain: DomainId,
+    pub active_domain_name: String,
+    pub confidence: f32,
+    pub allow_alnum_infix: bool,
+    pub allow_short_acronyms: bool,
+    pub alnum_tolerance: f32,
+    pub consonant_cluster_tolerance: f32,
+    pub in_code_span: bool,
+    pub domain_affinities: Vec<(DomainId, f32)>,
+}
+
+impl Default for DomainNoiseContext {
+    fn default() -> Self {
+        Self {
+            active_domain: canonical_domain_id(GENERAL_DOMAIN_NAME),
+            active_domain_name: GENERAL_DOMAIN_NAME.to_string(),
+            confidence: 0.0,
+            allow_alnum_infix: false,
+            allow_short_acronyms: false,
+            alnum_tolerance: 0.05,
+            consonant_cluster_tolerance: 0.15,
+            in_code_span: false,
+            domain_affinities: Vec::new(),
+        }
+    }
+}
 
 /// Adaptability-ordered sensory channel weights:
 /// `[0]=Visual (1.00), [1]=Audio (0.85), [2]=Tactile (0.75), [3]=Metabolic (0.65), [4]=Pain/Nociception (1.35), [5]=Proprioception/Equilibrium (0.90)`.
@@ -748,6 +834,7 @@ pub struct NumericConcept {
     pub grounding: f32,
     pub confidence: f32,
     pub provenance: ProvenanceTag,
+    pub primary_domain: DomainId,
     pub vec: Vec64,
     pub h: Vec64,
     pub frequency: u32,
@@ -768,6 +855,7 @@ impl NumericConcept {
             grounding,
             confidence: 0.0,
             provenance,
+            primary_domain: canonical_domain_id(GENERAL_DOMAIN_NAME),
             vec: base,
             h: base,
             frequency: 0,
@@ -827,10 +915,21 @@ impl HybridStateVector {
         weights: BTreeMap<ConceptId, f32>,
         vectors: &BTreeMap<ConceptId, NumericConcept>,
     ) -> Self {
-        let norm_l2: f32 = weights.values().map(|w| w * w).sum::<f32>().sqrt();
+        let mut damped = BTreeMap::new();
+        for (cid, w) in weights {
+            let sub = if w > 1.0 {
+                1.0 + w.ln()
+            } else if w < -1.0 {
+                -(1.0 + w.abs().ln())
+            } else {
+                w
+            };
+            damped.insert(cid, sub);
+        }
+        let norm_l2: f32 = damped.values().map(|w| w * w).sum::<f32>().sqrt();
         let mut sparse = BTreeMap::new();
         let mut dense = Vec64::zero();
-        for (cid, w) in weights {
+        for (cid, w) in damped {
             let nw = if norm_l2 > 1e-8 { w / norm_l2 } else { w };
             sparse.insert(cid, nw);
             let cvec = vectors

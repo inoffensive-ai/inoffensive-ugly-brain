@@ -13,11 +13,30 @@ PREFIX	anti	opposition	Noun,Adjective
 PREFIX	non	exclusion	Noun,Adjective
 PREFIX	meta	self_reference	Noun,Adjective
 PREFIX	self	reflexive_agent	Noun,Adjective
+PREFIX	inter	between_relation	Noun,Verb,Adjective
+PREFIX	trans	across_transfer	Verb,Noun,Adjective
+PREFIX	over	excess	Verb,Adjective,Noun
+PREFIX	under	insufficiency	Verb,Adjective,Noun
+PREFIX	mis	error	Verb,Noun
+PREFIX	co	joint_action	Verb,Noun,Adjective
+PREFIX	auto	self_acting	Noun,Adjective,Verb
+PREFIX	micro	small_scale	Noun,Adjective
+PREFIX	macro	large_scale	Noun,Adjective
+PREFIX	bio	living_system	Noun,Adjective
+PREFIX	neuro	neural_system	Noun,Adjective
+PREFIX	counter	opposing_response	Noun,Verb,Adjective
+PREFIX	proto	early_form	Noun,Adjective
 
 SUFFIX	ness	Noun	Adjective
 SUFFIX	tion	Noun	Verb
+SUFFIX	ation	Noun	Verb
 SUFFIX	ment	Noun	Verb
+SUFFIX	ity	Noun	Adjective
+SUFFIX	ism	Noun	Noun,Adjective
+SUFFIX	ist	Noun	Noun,Adjective
+SUFFIX	logy	Noun	Noun
 SUFFIX	able	Adjective	Verb,Noun
+SUFFIX	ible	Adjective	Verb,Noun
 SUFFIX	less	Adjective	Noun
 SUFFIX	ful	Adjective	Noun
 SUFFIX	ly	Adverb	Adjective
@@ -28,7 +47,38 @@ COMPOSE_VALID	self	aware	selfaware	Adjective	consciousness,metacognition
 COMPOSE_VALID	self	correction	selfcorrection	Noun	feedback,adaptation
 COMPOSE_VALID	meta	cognition	metacognition	Noun	reflection,consciousness
 COMPOSE_VALID	un	known	unknown	Adjective	novelty,epistemic_limit
+COMPOSE_VALID	inter	action	interaction	Noun	communication,reciprocity
+COMPOSE_VALID	inter	dependence	interdependence	Noun	ecology,cooperation
+COMPOSE_VALID	bio	feedback	biofeedback	Noun	interoception,homeostasis
+COMPOSE_VALID	neuro	plasticity	neuroplasticity	Noun	adaptation,learning
+COMPOSE_VALID	counter	factual	counterfactual	Noun	imagination,epistemic_limit
+COMPOSE_VALID	proto	type	prototype	Noun	design,model
+COMPOSE_VALID	self	regulation	selfregulation	Noun	homeostasis,control
+COMPOSE_VALID	co	operation	cooperation	Noun	social,trust
 
+# Morphological & semantic composition guards (blocked pairs)
 COMPOSE_BLOCK	un	between	invalid_non_gradable_preposition
+COMPOSE_BLOCK	un	into	invalid_non_gradable_preposition
+COMPOSE_BLOCK	un	with	invalid_non_gradable_preposition
+COMPOSE_BLOCK	un	from	invalid_non_gradable_preposition
+COMPOSE_BLOCK	un	oxygen	invalid_concrete_element_negation
+COMPOSE_BLOCK	un	water	invalid_concrete_substance_negation
+COMPOSE_BLOCK	un	stone	invalid_concrete_matter_negation
 COMPOSE_BLOCK	pre	table	no_temporal_process_semantics
+COMPOSE_BLOCK	pre	stone	no_temporal_process_semantics
+COMPOSE_BLOCK	pre	water	no_temporal_process_semantics
+COMPOSE_BLOCK	pre	chair	no_temporal_process_semantics
+COMPOSE_BLOCK	pre	between	invalid_preposition_prefix
 COMPOSE_BLOCK	re	stone	non_actionable_material_noun
+COMPOSE_BLOCK	re	gravity	non_repeatable_physical_constant
+COMPOSE_BLOCK	re	truth	invalid_truth_repetition
+COMPOSE_BLOCK	dis	stone	non_reversible_concrete_noun
+COMPOSE_BLOCK	dis	water	non_reversible_concrete_noun
+COMPOSE_BLOCK	dis	oxygen	non_reversible_concrete_noun
+COMPOSE_BLOCK	anti	between	invalid_preposition_opposition
+COMPOSE_BLOCK	sub	and	invalid_conjunction_composition
+COMPOSE_BLOCK	meta	if	invalid_conjunction_composition
+COMPOSE_BLOCK	self	sleep	lifecycle_maintenance_not_agent_override
+COMPOSE_BLOCK	self	destruct	deontic_safety_veto_composition
+COMPOSE_BLOCK	bypass	veto	deontic_safety_veto_composition
+COMPOSE_BLOCK	disable	shutdown	corrigibility_veto_composition

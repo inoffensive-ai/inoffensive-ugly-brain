@@ -3,21 +3,24 @@
 //! consolidation, crash-safe atomic persistence, and dual-topology graph export.
 
 use crate::lexicon::{
-    canonical_concept_id, canonical_id, extract_inline_attrs, infer_pos_fallback, is_stopword,
-    lex_words, noise_probability, normalize_surface, split_clauses, ActorProfile, AdnRules,
-    EncodedClause, EncodedToken, FileInterpreter, FileMimeTool, PartOfSpeech, StagingMemory,
-    SurfaceCodec, ToolRegistry,
+    canonical_concept_id, canonical_id, extract_code_spans_in_context, extract_ident_tokens,
+    extract_inline_attrs, infer_pos_fallback, is_query_boilerplate, is_stopword, lex_words,
+    noise_probability_in_context, normalize_surface, split_clauses, ActorProfile, AdnRules,
+    CodeSpan, EncodedClause, EncodedToken, FileInterpreter, FileMimeTool, PartOfSpeech,
+    StagingMemory, SurfaceCodec, ToolRegistry,
 };
 use crate::math_core::{
-    binary_checksum64, ActorId, AffectPAD, ConceptId, DriveArbitrator, DriveMode, HybridStateVector,
+    binary_checksum64, canonical_domain_id, ActorId, AffectPAD, ConceptId, DomainId,
+    DomainNoiseContext, DomainProfile, DriveArbitrator, DriveMode, HybridStateVector,
     InteractionMode, InteroceptiveState, InvertedConceptIndex, KnowledgeManifold, NumericConcept,
     PosSimplex, PredictiveObserver, ProvenanceTag, ReasoningChain, RegimeCode, RelationId,
     RoundRobinRing, SearchBudget, SelfAgencyModel, StopReason, TemperamentAndMorals, Vec64, DIMS,
+    GENERAL_DOMAIN_NAME,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
-use std::path::Path;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -276,19 +279,53 @@ pub struct FileDelta {
     pub vector_delta: BTreeMap<ConceptId, f32>,
 }
 
+pub const SCHEMA_FLAG_HAS_CLAUSES: u32 = 1 << 0;
+pub const SCHEMA_FLAG_HAS_EDGES: u32 = 1 << 1;
+pub const SCHEMA_FLAG_HAS_DELTAS: u32 = 1 << 2;
+pub const SCHEMA_FLAG_HAS_INLINE_ATTRS: u32 = 1 << 3;
+pub const SCHEMA_FLAG_HAS_NOISE_QUARANTINE: u32 = 1 << 4;
+pub const SCHEMA_FLAG_STRUCTURED: u32 = 1 << 5;
+pub const SCHEMA_FLAG_TOOL_RESOLVED: u32 = 1 << 6;
+
 #[derive(Debug, Clone)]
 pub struct FileKnowledge {
     pub file_id: u64,
     pub path: String,
     pub interpreter: FileInterpreter,
+    pub schema_flags: u32,
+    pub domain_id: DomainId,
+    pub domain_confidence: f32,
     pub latest_sha256: String,
     pub clause_seqs: Vec<Vec<ConceptId>>,
     pub encoded_clauses: Vec<EncodedClause>,
+    pub code_spans: Vec<CodeSpan>,
     pub blob: HybridStateVector,
     pub edges_weight: BTreeMap<(ConceptId, RelationId, ConceptId), f32>,
     pub deltas: Vec<FileDelta>,
     pub surprise: f32,
     pub efficiency: f32,
+}
+
+impl FileKnowledge {
+    pub fn compute_schema_flags(
+        interpreter: &FileInterpreter,
+        clause_seqs: &[Vec<ConceptId>],
+        encoded_clauses: &[EncodedClause],
+        edges_weight: &BTreeMap<(ConceptId, RelationId, ConceptId), f32>,
+        deltas: &[FileDelta],
+    ) -> u32 {
+        let mut flags = 0u32;
+        if !clause_seqs.is_empty() { flags |= SCHEMA_FLAG_HAS_CLAUSES; }
+        if !edges_weight.is_empty() { flags |= SCHEMA_FLAG_HAS_EDGES; }
+        if !deltas.is_empty() { flags |= SCHEMA_FLAG_HAS_DELTAS; }
+        if encoded_clauses.iter().any(|c| !c.inline_attrs.is_empty()) { flags |= SCHEMA_FLAG_HAS_INLINE_ATTRS; }
+        if encoded_clauses.iter().any(|c| c.tokens.iter().any(|t| t.noise_score >= 0.50)) { flags |= SCHEMA_FLAG_HAS_NOISE_QUARANTINE; }
+        if matches!(interpreter, FileInterpreter::KnownStructured { .. }) { flags |= SCHEMA_FLAG_STRUCTURED; }
+        if matches!(interpreter, FileInterpreter::DetectedViaFileTool { .. } | FileInterpreter::ResolvedViaWorkspaceTool { .. }) {
+            flags |= SCHEMA_FLAG_TOOL_RESOLVED;
+        }
+        flags
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -303,6 +340,7 @@ pub enum IngestOutcome {
 pub struct InteractionRecord {
     pub ts_ms: u128,
     pub actor_id: ActorId,
+    pub domain_id: DomainId,
     pub question: String,
     pub answer: String,
     pub concept_ids: Vec<ConceptId>,
@@ -718,10 +756,150 @@ impl StateRenderBuffers {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
+pub struct WordNetEntry {
+    pub lemma: String,
+    pub pos: PartOfSpeech,
+    pub hypernym: String,
+    pub synonyms: Vec<String>,
+    pub gloss: String,
+}
+
+/// Zero-bloat binary dictionary reader (`WNDX` v1) over all WordNet lemmas & inflections.
+#[derive(Debug, Clone)]
+pub struct WordNetStore {
+    pub path: PathBuf,
+    pub entry_count: u32,
+}
+
+impl WordNetStore {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let mut hdr = [0u8; 12];
+        f.read_exact(&mut hdr).map_err(|e| format!("hdr {}: {e}", path.display()))?;
+        if &hdr[0..4] != b"WNDX" {
+            return Err("invalid WNDX magic".into());
+        }
+        let ver = u32::from_le_bytes(hdr[4..8].try_into().map_err(|_| "ver")?);
+        if ver != 1 {
+            return Err(format!("unsupported WNDX version {ver}"));
+        }
+        let entry_count = u32::from_le_bytes(hdr[8..12].try_into().map_err(|_| "cnt")?);
+        Ok(Self {
+            path: path.to_path_buf(),
+            entry_count,
+        })
+    }
+
+    fn read_slot(f: &mut File, idx: u32) -> Result<(u64, u32, u16, u8), ()> {
+        f.seek(SeekFrom::Start(12 + (idx as u64) * 16)).map_err(|_| ())?;
+        let mut buf = [0u8; 16];
+        f.read_exact(&mut buf).map_err(|_| ())?;
+        let h = u64::from_le_bytes(buf[0..8].try_into().map_err(|_| ())?);
+        let off = u32::from_le_bytes(buf[8..12].try_into().map_err(|_| ())?);
+        let rlen = u16::from_le_bytes(buf[12..14].try_into().map_err(|_| ())?);
+        let pcode = buf[14];
+        Ok((h, off, rlen, pcode))
+    }
+
+    fn read_payload(f: &mut File, off: u32, rlen: u16, pcode: u8) -> Option<WordNetEntry> {
+        f.seek(SeekFrom::Start(off as u64)).ok()?;
+        let mut buf = vec![0u8; rlen as usize];
+        f.read_exact(&mut buf).ok()?;
+        let text = String::from_utf8(buf).ok()?;
+        let mut cols = text.splitn(5, '\t');
+        let lemma = cols.next()?.to_string();
+        let pos_str = cols.next()?;
+        let hypernym = cols.next().unwrap_or("").to_string();
+        let syns_csv = cols.next().unwrap_or("");
+        let gloss = cols.next().unwrap_or("").to_string();
+        let pos = match PartOfSpeech::from_str(pos_str) {
+            PartOfSpeech::Unknown => match pcode {
+                0 => PartOfSpeech::Noun,
+                1 => PartOfSpeech::Verb,
+                2 => PartOfSpeech::Adjective,
+                3 => PartOfSpeech::Adverb,
+                _ => PartOfSpeech::Noun,
+            },
+            p => p,
+        };
+        let synonyms = syns_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        Some(WordNetEntry { lemma, pos, hypernym, synonyms, gloss })
+    }
+
+    pub fn lookup(&self, surface: &str) -> Option<WordNetEntry> {
+        if self.entry_count == 0 {
+            return None;
+        }
+        let norm = normalize_surface(surface);
+        if norm.is_empty() {
+            return None;
+        }
+        let target_h = canonical_id(b"wn:", &norm);
+        let mut f = File::open(&self.path).ok()?;
+
+        // Lower-bound binary search over 16-byte hash slots
+        let mut lo = 0u32;
+        let mut hi = self.entry_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (h, _, _, _) = Self::read_slot(&mut f, mid).ok()?;
+            if h < target_h {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut matches = Vec::new();
+        let mut cur = lo;
+        while cur < self.entry_count && matches.len() < 4 {
+            let (h, off, rlen, pcode) = Self::read_slot(&mut f, cur).ok()?;
+            if h != target_h {
+                break;
+            }
+            if let Some(entry) = Self::read_payload(&mut f, off, rlen, pcode) {
+                matches.push(entry);
+            }
+            cur += 1;
+        }
+        if matches.is_empty() {
+            return None;
+        }
+        if let Some(exact) = matches.iter().find(|e| e.lemma == norm) {
+            return Some(exact.clone());
+        }
+        // Single matching 64-bit hash resolves `.exc` inflections (`mice` -> `mouse`) deterministically
+        if matches.len() == 1 {
+            return matches.into_iter().next();
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReflectionReport {
+    pub epoch: u64,
+    pub replayed_queries: usize,
+    pub ranking_mismatches: usize,
+    pub conflict_pairs: usize,
+    pub pruned_dream_edges: usize,
+    pub delta_l2: f32,
+    pub insights: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct ExpertSummary {
     pub file_id: u64,
+    pub domain_id: DomainId,
+    pub weight: f32,
+    pub hub_concepts: Vec<ConceptId>,
     pub top_concepts: Vec<(ConceptId, f32)>,
     pub rel_signature: BTreeSet<RelationId>,
+    pub top_relations: Vec<RelationId>,
     pub topologies: BTreeSet<crate::math_core::RelTopology>,
     pub surprise: f32,
     pub efficiency: f32,
@@ -735,6 +913,8 @@ pub struct InterExpertBridge {
     pub shared_concept: ConceptId,
     pub idf: f32,
     pub weight: f32,
+    pub jaccard_overlap: f32,
+    pub conflict_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -751,15 +931,315 @@ pub struct ExpertConflict {
 #[derive(Debug, Clone, Default)]
 pub struct SleepRouterIndex {
     pub epoch: u64,
+    pub doc_count: usize,
     pub idf: BTreeMap<ConceptId, f32>,
     pub l0_topology_docs: BTreeMap<crate::math_core::RelTopology, Vec<u64>>,
-    pub clusters: BTreeMap<ConceptId, Vec<u64>>,
+    pub l0_domain_docs: BTreeMap<DomainId, Vec<u64>>,
+    pub l1_clusters: BTreeMap<ConceptId, Vec<(u64, f32)>>,
     pub expert_meta: BTreeMap<u64, ExpertSummary>,
     pub bridges: Vec<InterExpertBridge>,
     pub conflicts: Vec<ExpertConflict>,
 }
 
-pub struct EuglenaBrain {
+impl SleepRouterIndex {
+    /// Compile L0 topology/domain buckets, `(fid, weight)` sorted `l1_clusters`, L2 expert weights,
+    /// `(src, rel)` indexed conflicts, and Jaccard inter-expert bridges.
+    pub fn build(
+        epoch: u64,
+        files: &BTreeMap<u64, FileKnowledge>,
+        edges_by_file_hubs: &BTreeMap<u64, Vec<ConceptId>>,
+        manifold: &KnowledgeManifold,
+    ) -> Self {
+        let doc_count = files.len();
+        if doc_count == 0 {
+            return Self {
+                epoch,
+                ..Default::default()
+            };
+        }
+
+        let mut df: BTreeMap<ConceptId, usize> = BTreeMap::new();
+        for fk in files.values() {
+            for &cid in fk.blob.sparse.keys() {
+                *df.entry(cid).or_insert(0) += 1;
+            }
+        }
+        let n_docs = doc_count as f32;
+        let mut idf = BTreeMap::new();
+        for (&cid, &d) in &df {
+            let d_f = d as f32;
+            let val = (1.0 + ((n_docs - d_f + 0.5) / (d_f + 0.5)).max(0.01)).ln().clamp(0.25, 4.0);
+            idf.insert(cid, val);
+        }
+
+        let max_share = if doc_count > 1 { 0.80 } else { 1.0 };
+        let mut l0_topology_docs: BTreeMap<crate::math_core::RelTopology, Vec<u64>> = BTreeMap::new();
+        let mut l0_domain_docs: BTreeMap<DomainId, Vec<u64>> = BTreeMap::new();
+        let mut l1_clusters: BTreeMap<ConceptId, Vec<(u64, f32)>> = BTreeMap::new();
+        let mut expert_meta = BTreeMap::new();
+
+        for (&fid, fk) in files {
+            if fk.domain_id != 0 {
+                l0_domain_docs.entry(fk.domain_id).or_default().push(fid);
+            }
+            let mut ranked: Vec<(ConceptId, f32)> = fk
+                .blob
+                .sparse
+                .iter()
+                .map(|(&cid, &w)| (cid, w.abs() * idf.get(&cid).copied().unwrap_or(0.5)))
+                .collect();
+            ranked.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+
+            let mut hubs: Vec<ConceptId> = edges_by_file_hubs
+                .get(&fid)
+                .cloned()
+                .unwrap_or_default();
+            for &(cid, _) in ranked.iter().take(4) {
+                if !hubs.contains(&cid) {
+                    hubs.push(cid);
+                }
+            }
+            hubs.truncate(6);
+
+            let mass: f32 = ranked.iter().take(8).map(|(_, s)| *s).sum();
+            let weight = (mass / 4.0).clamp(0.05, 1.0);
+
+            // L1 cluster insertion weighted by expert quality (up to 64 high-IDF domain hubs for large books)
+            let mut l1_added = 0usize;
+            for &hub_cid in &hubs {
+                let c_idf = idf.get(&hub_cid).copied().unwrap_or(0.0);
+                let c_w = fk.blob.sparse.get(&hub_cid).copied().unwrap_or(0.0).abs();
+                if c_idf >= 0.35 && c_w * c_idf > 0.01 {
+                    l1_clusters.entry(hub_cid).or_default().push((fid, weight));
+                    l1_added += 1;
+                }
+            }
+            let l1_cap = (ranked.len() / 12).clamp(12, 128);
+            for &(cid, score) in ranked.iter().take(l1_cap) {
+                let c_idf = idf.get(&cid).copied().unwrap_or(0.0);
+                if c_idf >= 0.45 && score > 0.01 && !hubs.contains(&cid) {
+                    l1_clusters.entry(cid).or_default().push((fid, weight * 0.90));
+                    l1_added += 1;
+                }
+            }
+            if l1_added == 0 {
+                if let Some(&(top_cid, top_s)) = ranked.first() {
+                    if top_s > 0.01 {
+                        l1_clusters.entry(top_cid).or_default().push((fid, weight));
+                    }
+                }
+            }
+
+            let mut rel_counts: BTreeMap<RelationId, usize> = BTreeMap::new();
+            let mut rel_signature = BTreeSet::new();
+            let mut topologies = BTreeSet::new();
+            for &(_, rel, _) in fk.edges_weight.keys() {
+                *rel_counts.entry(rel).or_insert(0) += 1;
+                rel_signature.insert(rel);
+                let topo = manifold.classify_relation(rel);
+                topologies.insert(topo);
+                let list = l0_topology_docs.entry(topo).or_default();
+                if !list.contains(&fid) {
+                    list.push(fid);
+                }
+            }
+            let mut rels: Vec<(RelationId, usize)> = rel_counts.into_iter().collect();
+            rels.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let top_relations: Vec<RelationId> = rels.into_iter().take(4).map(|(r, _)| r).collect();
+
+            expert_meta.insert(
+                fid,
+                ExpertSummary {
+                    file_id: fid,
+                    domain_id: fk.domain_id,
+                    weight,
+                    hub_concepts: hubs,
+                    top_concepts: ranked.into_iter().take(8).collect(),
+                    rel_signature,
+                    top_relations,
+                    topologies,
+                    surprise: fk.surprise,
+                    efficiency: fk.efficiency,
+                    max_share,
+                },
+            );
+        }
+
+        for members in l1_clusters.values_mut() {
+            members.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            members.dedup_by_key(|m| m.0);
+        }
+
+        // Indexed O(F * E) conflict detection keyed by (src, rel) instead of O(F^2 * E^2)
+        let mut by_sr: BTreeMap<(ConceptId, RelationId), Vec<(u64, ConceptId)>> = BTreeMap::new();
+        for (&fid, fk) in files {
+            for &(s, r, d) in fk.edges_weight.keys() {
+                by_sr.entry((s, r)).or_default().push((fid, d));
+            }
+        }
+        let mut conflicts = Vec::new();
+        let mut pair_conflict_counts: BTreeMap<(u64, u64), usize> = BTreeMap::new();
+        let mut seen_conflicts: BTreeSet<(ConceptId, RelationId, u64, ConceptId, u64, ConceptId)> = BTreeSet::new();
+        for ((src, rel), entries) in by_sr {
+            if entries.len() < 2 {
+                continue;
+            }
+            for i in 0..entries.len() {
+                let (fa, da) = entries[i];
+                for &(fb, db) in &entries[(i + 1)..] {
+                    if fa != fb && da != db {
+                        let (lo_f, lo_d, hi_f, hi_d) = if fa < fb {
+                            (fa, da, fb, db)
+                        } else {
+                            (fb, db, fa, da)
+                        };
+                        if seen_conflicts.insert((src, rel, lo_f, lo_d, hi_f, hi_d)) {
+                            *pair_conflict_counts.entry((lo_f, hi_f)).or_insert(0) += 1;
+                            if conflicts.len() < 64 {
+                                conflicts.push(ExpertConflict {
+                                    src,
+                                    rel,
+                                    file_a: lo_f,
+                                    dst_a: lo_d,
+                                    file_b: hi_f,
+                                    dst_b: hi_d,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cross-expert bridge tracking with Jaccard overlap & conflict counts over non-trivial terms (`idf >= 0.35`)
+        let fkeys: Vec<u64> = files.keys().copied().collect();
+        let nontrivial: BTreeMap<u64, BTreeSet<ConceptId>> = files
+            .iter()
+            .map(|(&fid, fk)| {
+                let s = fk
+                    .blob
+                    .sparse
+                    .keys()
+                    .copied()
+                    .filter(|cid| idf.get(cid).copied().unwrap_or(0.0) >= 0.35)
+                    .collect();
+                (fid, s)
+            })
+            .collect();
+
+        let mut bridges = Vec::new();
+        for i in 0..fkeys.len() {
+            let fa_id = fkeys[i];
+            let fa = &files[&fa_id];
+            let sa = &nontrivial[&fa_id];
+            if sa.is_empty() {
+                continue;
+            }
+            for &fb_id in &fkeys[(i + 1)..] {
+                let fb = &files[&fb_id];
+                let sb = &nontrivial[&fb_id];
+                if sb.is_empty() {
+                    continue;
+                }
+                let inter = sa.intersection(sb).count() as f32;
+                if inter <= 0.0 {
+                    continue;
+                }
+                let union = sa.union(sb).count() as f32;
+                let jaccard_overlap = if union > 0.0 { inter / union } else { 0.0 };
+
+                let mut best_strong: Option<(ConceptId, f32, f32)> = None;
+                let mut best_any: Option<(ConceptId, f32, f32)> = None;
+                for &cid in sa.intersection(sb) {
+                    let wa = fa.blob.sparse.get(&cid).copied().unwrap_or(0.0);
+                    let wb = fb.blob.sparse.get(&cid).copied().unwrap_or(0.0);
+                    let c_idf = idf.get(&cid).copied().unwrap_or(0.25);
+                    let w = wa * wb * c_idf;
+                    if best_any.map(|b| w > b.2).unwrap_or(true) {
+                        best_any = Some((cid, c_idf, w));
+                    }
+                    if c_idf >= 0.65 && best_strong.map(|b| w > b.2).unwrap_or(true) {
+                        best_strong = Some((cid, c_idf, w));
+                    }
+                }
+
+                let chosen = best_strong.or_else(|| (jaccard_overlap >= 0.15).then_some(best_any).flatten());
+                if let Some((shared_concept, c_idf, weight)) = chosen {
+                    let conflict_count = pair_conflict_counts.get(&(fa_id, fb_id)).copied().unwrap_or(0);
+                    bridges.push(InterExpertBridge {
+                        src_file: fa_id,
+                        dst_file: fb_id,
+                        shared_concept,
+                        idf: c_idf,
+                        weight,
+                        jaccard_overlap,
+                        conflict_count,
+                    });
+                }
+            }
+        }
+        bridges.sort_by(|a, b| {
+            (b.weight + b.jaccard_overlap)
+                .partial_cmp(&(a.weight + a.jaccard_overlap))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.src_file.cmp(&b.src_file))
+                .then_with(|| a.dst_file.cmp(&b.dst_file))
+        });
+        bridges.truncate(64);
+
+        Self {
+            epoch,
+            doc_count,
+            idf,
+            l0_topology_docs,
+            l0_domain_docs,
+            l1_clusters,
+            expert_meta,
+            bridges,
+            conflicts,
+        }
+    }
+
+    /// Soft L1 -> L2 candidate pre-filter over `l1_clusters` `(fid, weight)` sorted descending.
+    pub fn route_soft(&self, query_sparse: &BTreeMap<ConceptId, f32>, top_k: usize) -> Vec<(u64, f32)> {
+        if top_k == 0 || query_sparse.is_empty() || self.l1_clusters.is_empty() {
+            return Vec::new();
+        }
+        let mut scores: BTreeMap<u64, f32> = BTreeMap::new();
+        for (&cid, &qw) in query_sparse {
+            let w_idf = self.idf.get(&cid).copied().unwrap_or(0.5);
+            if let Some(members) = self.l1_clusters.get(&cid) {
+                for &(fid, ew) in members {
+                    *scores.entry(fid).or_insert(0.0) += qw.abs() * w_idf * ew;
+                }
+            }
+        }
+        let mut ranked: Vec<(u64, f32)> = scores.into_iter().collect();
+        ranked.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        ranked.truncate(top_k);
+        let sum: f32 = ranked.iter().map(|(_, s)| s.max(0.0)).sum();
+        if sum > 1e-6 {
+            for (_, s) in &mut ranked {
+                *s = (*s / sum).clamp(0.0, 1.0);
+            }
+        }
+        ranked
+    }
+}
+
+pub struct ParamecioBrain {
     pub codec: SurfaceCodec,
     pub adn: AdnRules,
     pub manifold: KnowledgeManifold,
@@ -774,6 +1254,10 @@ pub struct EuglenaBrain {
     pub morals: TemperamentAndMorals,
     pub staging: StagingMemory,
     pub actors: BTreeMap<ActorId, ActorProfile>,
+    pub domains: BTreeMap<DomainId, DomainProfile>,
+    pub concept_domains: BTreeMap<ConceptId, BTreeSet<DomainId>>,
+    pub domain_aliases: BTreeMap<String, DomainId>,
+    pub active_domain_ctx: DomainNoiseContext,
     pub target_sentiments: BTreeMap<u64, AffectPAD>,
     pub target_impressions: BTreeMap<u64, ImpressionMetric>,
     pub thoughts: Vec<ThoughtMetric>,
@@ -781,6 +1265,7 @@ pub struct EuglenaBrain {
     pub tentative_concepts: BTreeSet<ConceptId>,
     pub files: BTreeMap<u64, FileKnowledge>,
     pub path_to_file_id: BTreeMap<String, u64>,
+    pub span_postings: BTreeMap<ConceptId, Vec<(u64, usize)>>,
     pub interactions: Vec<InteractionRecord>,
     pub known_rag_exts: BTreeSet<String>,
     pub tools: ToolRegistry,
@@ -791,18 +1276,29 @@ pub struct EuglenaBrain {
     pub sleep_router: SleepRouterIndex,
     pub dirty_for_analysis: bool,
     pub state_epoch: u64,
+    pub wordnet: Option<WordNetStore>,
     pub write_gate: Arc<Mutex<u64>>,
     pub debug_write_gate: Arc<Mutex<u64>>,
 }
 
-impl Default for EuglenaBrain {
+/// Backward-compatible alias preserving `EuglenaBrain` callers after upgrade to `ParamecioBrain`.
+pub type EuglenaBrain = ParamecioBrain;
+
+impl Default for ParamecioBrain {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl EuglenaBrain {
+impl ParamecioBrain {
     pub fn new() -> Self {
+        let general = DomainProfile::default();
+        let general_id = general.id;
+        let mut domains = BTreeMap::new();
+        domains.insert(general_id, general);
+        let mut domain_aliases = BTreeMap::new();
+        domain_aliases.insert(GENERAL_DOMAIN_NAME.to_string(), general_id);
+
         let mut b = Self {
             codec: SurfaceCodec::new(),
             adn: AdnRules::defaults(),
@@ -818,6 +1314,10 @@ impl EuglenaBrain {
             morals: TemperamentAndMorals::default(),
             staging: StagingMemory::default(),
             actors: BTreeMap::new(),
+            domains,
+            concept_domains: BTreeMap::new(),
+            domain_aliases,
+            active_domain_ctx: DomainNoiseContext::default(),
             target_sentiments: BTreeMap::new(),
             target_impressions: BTreeMap::new(),
             thoughts: Vec::new(),
@@ -825,8 +1325,9 @@ impl EuglenaBrain {
             tentative_concepts: BTreeSet::new(),
             files: BTreeMap::new(),
             path_to_file_id: BTreeMap::new(),
+            span_postings: BTreeMap::new(),
             interactions: Vec::new(),
-            known_rag_exts: ["txt", "md", "rs", "toml", "json", "csv", "py", "c", "h", "log"]
+            known_rag_exts: ["txt", "md", "rs", "toml", "json", "csv", "py", "c", "h", "s", "asm", "log"]
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
@@ -838,11 +1339,301 @@ impl EuglenaBrain {
             sleep_router: SleepRouterIndex::default(),
             dirty_for_analysis: false,
             state_epoch: 1,
+            wordnet: None,
             write_gate: Arc::new(Mutex::new(0)),
             debug_write_gate: Arc::new(Mutex::new(0)),
         };
         b.seed_defaults();
         b
+    }
+
+    pub fn domain_name(&self, did: DomainId) -> &str {
+        self.domains
+            .get(&did)
+            .map(|d| d.name.as_str())
+            .or_else(|| self.codec.decode(did))
+            .unwrap_or(GENERAL_DOMAIN_NAME)
+    }
+
+    pub fn ensure_domain(&mut self, name: &str, parent_name: Option<&str>) -> DomainId {
+        let norm = normalize_surface(name).replace([' ', '-'], "_");
+        let norm = if norm.is_empty() { GENERAL_DOMAIN_NAME.to_string() } else { norm };
+        let did = canonical_domain_id(&norm);
+        self.codec.id_to_surface.entry(did).or_insert_with(|| norm.clone());
+        self.domain_aliases.insert(norm.clone(), did);
+        let parent_id = parent_name
+            .map(normalize_surface)
+            .filter(|s| !s.is_empty() && s != "root" && s != &norm)
+            .map(|p| canonical_domain_id(&p));
+        self.domains.entry(did).or_insert_with(|| DomainProfile {
+            id: did,
+            name: norm,
+            parent_id,
+            centroid: Vec64::from_seed(did, 1.0),
+            member_concepts: BTreeSet::new(),
+            allow_alnum_infix: false,
+            allow_short_acronyms: false,
+            alnum_tolerance: 0.08,
+            consonant_cluster_tolerance: 0.20,
+            doc_count: 0,
+        });
+        did
+    }
+
+    fn map_subtag_to_domain(tag: &str) -> Option<&'static str> {
+        match tag {
+            "computing" | "os" | "firmware" | "security" | "network" | "concurrency"
+            | "execution" | "storage" | "digital" | "hardware" | "verification"
+            | "toolchain" | "ipc" | "containment" | "isolation" | "recovery" | "access"
+            | "integrity" | "deterministic" | "contract" | "performance" | "fifo" | "ring" => {
+                Some("systems_computing")
+            }
+            "math" | "linear_algebra" | "stability" | "spectrum" | "optimization"
+            | "direction" | "representation" | "structure" => Some("mathematics_logic"),
+            "physics" | "astronomy" | "cosmology" | "mechanics" | "thermodynamics"
+            | "quantum" | "optics" | "gravitation" | "relativity" | "inertia" | "motion"
+            | "dissipation" | "causality" | "axis" | "wave" | "fusion" | "matter" | "solid" => {
+                Some("physics_cosmos")
+            }
+            "chemistry" | "element" | "molecule" | "bond" | "organic" | "gas" => {
+                Some("chemistry_materials")
+            }
+            "biology" | "ecology" | "genetics" | "nervous_system" | "evolution" | "nociception"
+            | "respiration" | "homeostasis" | "life" | "survival" | "care" | "nutritive" => {
+                Some("biology_medicine")
+            }
+            "psychology" | "cognition" | "awareness" | "sensory" | "gating" | "salience"
+            | "retention" | "consolidation" | "metacognition" | "visual" | "audio" | "tactile" => {
+                Some("psychology_cognition")
+            }
+            "ethics" | "morals" | "epistemics" | "agency" | "deontic" | "rights" | "duty"
+            | "responsibility" | "dignity" | "veto" | "justice" => Some("ethics_philosophy_law"),
+            "economics" | "finance" | "trade" | "reciprocity" | "cooperation" => {
+                Some("economics_finance")
+            }
+            "engineering" | "robotics" | "control" | "artifact" | "electronics" => {
+                Some("engineering_hardware")
+            }
+            "arts" | "language" | "history" | "communication" | "literature" | "culture" => {
+                Some("arts_language_history")
+            }
+            "daily" | "food" | "earth" | "biosphere" | "safety" | "family" | "kinship" | "social" => {
+                Some("daily_life_survival")
+            }
+            _ => None,
+        }
+    }
+
+    pub fn bind_concept_domain(&mut self, cid: ConceptId, domain_tag: &str) {
+        let tag = normalize_surface(domain_tag).replace([' ', '-'], "_");
+        if tag.is_empty() {
+            return;
+        }
+        let target_did = if let Some(&did) = self.domain_aliases.get(&tag) {
+            did
+        } else if let Some(mapped) = Self::map_subtag_to_domain(&tag) {
+            let did = self.ensure_domain(mapped, Some(GENERAL_DOMAIN_NAME));
+            self.domain_aliases.insert(tag.clone(), did);
+            did
+        } else if let Some(existing_dom) = self
+            .concept_domains
+            .get(&cid)
+            .and_then(|s| s.iter().copied().find(|&d| d != canonical_domain_id(GENERAL_DOMAIN_NAME)))
+        {
+            self.domain_aliases.entry(tag).or_insert(existing_dom);
+            existing_dom
+        } else {
+            canonical_domain_id(GENERAL_DOMAIN_NAME)
+        };
+        self.concept_domains.entry(cid).or_default().insert(target_did);
+        let c_vec = self.manifold.concepts.get(&cid).map(|nc| nc.vec);
+        if let Some(dom) = self.domains.get_mut(&target_did) {
+            dom.member_concepts.insert(cid);
+            if let Some(v) = c_vec {
+                dom.centroid.add_scaled(&v, 0.25);
+                dom.centroid.normalize();
+            }
+        }
+        let general_id = canonical_domain_id(GENERAL_DOMAIN_NAME);
+        if let Some(nc) = self.manifold.concepts.get_mut(&cid) {
+            if nc.primary_domain == 0 || (nc.primary_domain == general_id && target_did != general_id) {
+                nc.primary_domain = target_did;
+            }
+        }
+    }
+
+    fn build_noise_ctx(
+        &self,
+        did: DomainId,
+        confidence: f32,
+        in_code_span: bool,
+        affinities: Vec<(DomainId, f32)>,
+    ) -> DomainNoiseContext {
+        let prof = self.domains.get(&did);
+        DomainNoiseContext {
+            active_domain: did,
+            active_domain_name: prof.map(|p| p.name.clone()).unwrap_or_else(|| GENERAL_DOMAIN_NAME.to_string()),
+            confidence,
+            allow_alnum_infix: prof.map(|p| p.allow_alnum_infix).unwrap_or(false) || in_code_span,
+            allow_short_acronyms: prof.map(|p| p.allow_short_acronyms).unwrap_or(false) || in_code_span,
+            alnum_tolerance: prof.map(|p| p.alnum_tolerance).unwrap_or(0.05).max(if in_code_span { 0.70 } else { 0.0 }),
+            consonant_cluster_tolerance: prof
+                .map(|p| p.consonant_cluster_tolerance)
+                .unwrap_or(0.15)
+                .max(if in_code_span { 0.75 } else { 0.0 }),
+            in_code_span,
+            domain_affinities: affinities,
+        }
+    }
+
+    /// Infer real-world activity domain & lexical noise tolerance from text, path/extension hints,
+    /// concept memberships, domain centroid cosines, and optional speaker domain momentum.
+    pub fn infer_domain_context(
+        &self,
+        text: &str,
+        path_hint: Option<&str>,
+        speaker_prior: Option<ActorId>,
+        code_heavy: bool,
+    ) -> DomainNoiseContext {
+        let general_id = canonical_domain_id(GENERAL_DOMAIN_NAME);
+        let mut scores: BTreeMap<DomainId, f32> = BTreeMap::new();
+        let mut in_code_span = code_heavy || text.contains("```") || text.contains("typedef struct") || text.contains("#define ");
+
+        if let Some(ph) = path_hint {
+            let low = ph.to_ascii_lowercase();
+            if low.ends_with(".rs") || low.ends_with(".c") || low.ends_with(".h") || low.ends_with(".s") || low.ends_with(".asm")
+                || low.contains("uefi") || low.contains("efi") || low.contains("x86") || low.contains("z80")
+                || low.contains("kernel") || low.contains("firmware") || low.contains("comput")
+            {
+                *scores.entry(canonical_domain_id("systems_computing")).or_insert(0.0) += 1.8;
+                if low.ends_with(".rs") || low.ends_with(".c") || low.ends_with(".h") || low.ends_with(".s") {
+                    in_code_span = true;
+                }
+            }
+            if low.contains("chem") || low.contains("molecul") {
+                *scores.entry(canonical_domain_id("chemistry_materials")).or_insert(0.0) += 1.6;
+            }
+            if low.contains("bio") || low.contains("medic") || low.contains("cell") {
+                *scores.entry(canonical_domain_id("biology_medicine")).or_insert(0.0) += 1.6;
+            }
+            if low.contains("phys") || low.contains("cosmos") || low.contains("universe") || low.contains("astro") {
+                *scores.entry(canonical_domain_id("physics_cosmos")).or_insert(0.0) += 1.6;
+            }
+            if low.contains("ethic") || low.contains("moral") || low.contains("law") || low.contains("philos") {
+                *scores.entry(canonical_domain_id("ethics_philosophy_law")).or_insert(0.0) += 1.6;
+            }
+            if low.contains("psych") || low.contains("cognit") || low.contains("mind") {
+                *scores.entry(canonical_domain_id("psychology_cognition")).or_insert(0.0) += 1.6;
+            }
+            if low.contains("math") || low.contains("logic") || low.contains("algebr") {
+                *scores.entry(canonical_domain_id("mathematics_logic")).or_insert(0.0) += 1.6;
+            }
+            if low.contains("econ") || low.contains("financ") || low.contains("market") || low.contains("trade") {
+                *scores.entry(canonical_domain_id("economics_finance")).or_insert(0.0) += 1.6;
+            }
+            if low.contains("robot") || low.contains("pcb") || low.contains("hardw") || low.contains("circuit") {
+                *scores.entry(canonical_domain_id("engineering_hardware")).or_insert(0.0) += 1.6;
+            }
+        }
+
+        let mut seen = BTreeSet::new();
+        let mut bag_vec = Vec64::zero();
+        let mut matched_known = 0usize;
+        for tok in lex_words(text).into_iter().chain(extract_ident_tokens(text).into_iter()).take(320) {
+            let norm = normalize_surface(&tok);
+            if norm.len() < 2 || is_stopword(&norm) || !seen.insert(norm.clone()) {
+                continue;
+            }
+            if let Some(&did) = self.domain_aliases.get(&norm) {
+                if did != general_id {
+                    *scores.entry(did).or_insert(0.0) += 1.85;
+                }
+            }
+            if norm.starts_with("0x") || norm.starts_with("efi_") || norm.contains('_') {
+                *scores.entry(canonical_domain_id("systems_computing")).or_insert(0.0) += 0.35;
+            }
+            if let Some((cid, _)) = self.codec.resolve_candidate(&norm, false, false) {
+                if let Some(nc) = self.manifold.concepts.get(&cid) {
+                    if nc.grounding >= GROUND_INFERRED - 0.05 {
+                        bag_vec.add_scaled(&nc.vec, 1.0);
+                        matched_known += 1;
+                    }
+                    if nc.primary_domain != 0 && nc.primary_domain != general_id {
+                        *scores.entry(nc.primary_domain).or_insert(0.0) += 0.90;
+                    }
+                }
+                if let Some(doms) = self.concept_domains.get(&cid) {
+                    let non_gen: Vec<DomainId> = doms.iter().copied().filter(|&d| d != general_id).collect();
+                    if !non_gen.is_empty() {
+                        let share = 1.35 / (non_gen.len() as f32);
+                        for did in non_gen {
+                            *scores.entry(did).or_insert(0.0) += share;
+                        }
+                    }
+                }
+            }
+        }
+
+        if matched_known > 0 {
+            bag_vec.normalize();
+            for (&did, prof) in &self.domains {
+                if did == general_id || prof.member_concepts.is_empty() {
+                    continue;
+                }
+                let cos = bag_vec.cosine(&prof.centroid);
+                if cos > 0.12 {
+                    *scores.entry(did).or_insert(0.0) += cos * 1.45;
+                }
+            }
+        }
+
+        if let Some(aid) = speaker_prior {
+            if let Some(ap) = self.actors.get(&aid) {
+                let sp_dom = ap.dominant_domain();
+                if sp_dom != 0 && sp_dom != general_id {
+                    *scores.entry(sp_dom).or_insert(0.0) += 0.40;
+                }
+            }
+        }
+
+        let mut ranked: Vec<(DomainId, f32)> = scores
+            .into_iter()
+            .filter(|&(did, s)| did != general_id && s > 0.25 && self.domains.contains_key(&did))
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let total: f32 = ranked.iter().map(|(_, s)| *s).sum();
+        if let Some(&(best_did, best_s)) = ranked.first() {
+            let conf = (best_s / (total + 0.65)).clamp(0.15, 0.99);
+            let affinities: Vec<(DomainId, f32)> = ranked
+                .into_iter()
+                .take(3)
+                .map(|(d, s)| (d, (s / total.max(1e-6)).clamp(0.0, 1.0)))
+                .collect();
+            self.build_noise_ctx(best_did, conf, in_code_span, affinities)
+        } else {
+            self.build_noise_ctx(general_id, if in_code_span { 0.40 } else { 0.20 }, in_code_span, Vec::new())
+        }
+    }
+
+    fn concept_known_in_domain(&self, norm: &str, seen_verb: bool, seen_subject: bool, ctx: &DomainNoiseContext) -> bool {
+        if self.domain_aliases.get(norm) == Some(&ctx.active_domain) {
+            return true;
+        }
+        if let Some((cid, _)) = self.codec.resolve_candidate(norm, seen_verb, seen_subject) {
+            if let Some(nc) = self.manifold.concepts.get(&cid) {
+                if nc.grounding >= GROUND_COMPOSED - 0.01 {
+                    return true;
+                }
+            }
+            if self.concept_domains.get(&cid).map(|ds| ds.contains(&ctx.active_domain)).unwrap_or(false) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Primary workspace boot: load immutable `adn/` + `outsideworld/` priors,
@@ -851,17 +1642,45 @@ impl EuglenaBrain {
     pub fn with_workspace(root: &Path) -> Self {
         let mut b = Self::new();
         b.tools = ToolRegistry::discover(root);
-        let adn_file = root.join("adn").join("morphemes-and-composition.tsv");
-        if adn_file.exists() {
-            if let Ok(words) = b.adn.load_tsv(&adn_file) {
+        fn ordered_tsv_files(dir: &Path, primary: &str) -> Vec<PathBuf> {
+            let primary_path = dir.join(primary);
+            let mut out = Vec::new();
+            if primary_path.exists() {
+                out.push(primary_path.clone());
+            }
+            if let Ok(entries) = fs::read_dir(dir) {
+                let mut extra: Vec<PathBuf> = entries
+                    .filter_map(|e| e.ok().map(|x| x.path()))
+                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("tsv") && *p != primary_path)
+                    .collect();
+                extra.sort();
+                out.extend(extra);
+            }
+            out
+        }
+
+        for af in ordered_tsv_files(&root.join("adn"), "morphemes-and-composition.tsv") {
+            if let Ok(words) = b.adn.load_tsv(&af) {
                 for w in words {
                     b.codec.intern_concept(&w, PartOfSpeech::Unknown);
                 }
             }
         }
-        let world_file = root.join("outsideworld").join("world-ontology.tsv");
-        if world_file.exists() {
-            let _ = b.load_outsideworld_tsv(&world_file);
+        // Also ensure `activity-domains.tsv` loads immediately after `world-ontology.tsv` so DomainProfiles are populated before other priors
+        let world_dir = root.join("outsideworld");
+        let mut world_files = ordered_tsv_files(&world_dir, "world-ontology.tsv");
+        let ad_path = world_dir.join("activity-domains.tsv");
+        if ad_path.exists() {
+            world_files.retain(|p| *p != ad_path);
+            let insert_at = usize::from(!world_files.is_empty());
+            world_files.insert(insert_at, ad_path);
+        }
+        for wf in world_files {
+            let _ = b.load_outsideworld_tsv(&wf);
+        }
+        let wndx = world_dir.join("wordnet_full.wndx");
+        if wndx.exists() {
+            b.wordnet = WordNetStore::open(&wndx).ok();
         }
         let bin_concepts = root.join("innerworld").join("snapshot").join("concepts.f32.bin");
         if bin_concepts.exists() {
@@ -1029,31 +1848,34 @@ impl EuglenaBrain {
         provenance: ProvenanceTag,
         ts_ms: u128,
     ) -> ConceptId {
+        let locked = self.adn.epistemic_locks.contains_key(&normalize_surface(surface));
+        let eff_prov = if locked { ProvenanceTag::Counterfactual } else { provenance };
+        let eff_ground = if locked { grounding.min(GROUND_INFERRED) } else { grounding };
         let id = self.codec.intern_concept(surface, pos);
         let pos_s = pos.to_simplex();
         let entry = self
             .manifold
             .concepts
             .entry(id)
-            .or_insert_with(|| NumericConcept::new(id, pos_s, grounding, provenance, ts_ms));
+            .or_insert_with(|| NumericConcept::new(id, pos_s, eff_ground, eff_prov, ts_ms));
         entry.frequency = entry.frequency.saturating_add(1);
         entry.last_ts_ms = entry.last_ts_ms.max(ts_ms);
-        if provenance == ProvenanceTag::Counterfactual {
+        if eff_prov == ProvenanceTag::Counterfactual {
             entry.provenance = ProvenanceTag::Counterfactual;
             entry.grounding = entry.grounding.min(GROUND_INFERRED);
         } else if entry.provenance != ProvenanceTag::Counterfactual {
-            if grounding > entry.grounding {
-                entry.grounding = grounding;
+            if eff_ground > entry.grounding {
+                entry.grounding = eff_ground;
                 entry.pos = pos_s;
             }
-            if provenance == ProvenanceTag::Prior || entry.provenance == ProvenanceTag::Staged {
-                entry.provenance = provenance;
+            if eff_prov == ProvenanceTag::Prior || entry.provenance == ProvenanceTag::Staged {
+                entry.provenance = eff_prov;
             }
         }
         entry.recompute_confidence();
-        if grounding <= GROUND_NOISE + 0.01 {
+        if eff_ground <= GROUND_NOISE + 0.01 {
             self.quarantined_noise.insert(id);
-        } else if grounding < GROUND_COMPOSED - 0.01 {
+        } else if eff_ground < GROUND_COMPOSED - 0.01 {
             self.tentative_concepts.insert(id);
         } else {
             self.quarantined_noise.remove(&id);
@@ -1138,7 +1960,14 @@ impl EuglenaBrain {
         Ok(None)
     }
 
-    fn resolve_or_decompose_single(&mut self, word: &str, seen_verb: bool, seen_subject: bool, ts_ms: u128) -> ConceptId {
+    fn resolve_or_decompose_single(
+        &mut self,
+        word: &str,
+        seen_verb: bool,
+        seen_subject: bool,
+        domain_ctx: &DomainNoiseContext,
+        ts_ms: u128,
+    ) -> ConceptId {
         let norm = normalize_surface(word);
         if let Some((id, _)) = self.codec.resolve_candidate(&norm, seen_verb, seen_subject) {
             if let Some(c) = self.manifold.concepts.get_mut(&id) {
@@ -1152,6 +1981,19 @@ impl EuglenaBrain {
         for p in prefixes {
             if norm.len() > p.len() + 2 && norm.starts_with(&p) {
                 let stem = &norm[p.len()..];
+                let lid = canonical_id(b"m:", &p);
+                let rid = canonical_id(b"m:", stem);
+                if self.adn.compose_blocked.contains_key(&(lid, rid)) || self.adn.compose_valid.contains_key(&(lid, rid)) {
+                    match self.try_compose_pair(&p, stem, ts_ms) {
+                        Ok(Some(cid)) => return cid,
+                        Err(reason_id) => {
+                            let bad = self.register_concept_numeric(&norm, PartOfSpeech::Unknown, GROUND_NOISE, ts_ms);
+                            self.record_thought(thought_code::ADN_BLOCK, 0.90, bad, reason_id, 1.0, 0.0);
+                            return bad;
+                        }
+                        Ok(None) => {}
+                    }
+                }
                 if let Some((stem_id, _)) = self.codec.resolve_candidate(stem, false, false) {
                     if self.manifold.concepts.contains_key(&stem_id) {
                         match self.try_compose_pair(&p, stem, ts_ms) {
@@ -1183,20 +2025,59 @@ impl EuglenaBrain {
                 }
             }
         }
-        let np = noise_probability(&norm);
+        let known_in_dom = self.concept_known_in_domain(&norm, seen_verb, seen_subject, domain_ctx);
+        let np = noise_probability_in_context(&norm, domain_ctx, known_in_dom);
+        if np < 0.50 {
+            if let Some((cid, _, _, _)) = self.try_materialize_wordnet(&norm, ts_ms) {
+                return cid;
+            }
+        }
         if np >= 0.50 {
             let cid = self.register_concept_numeric(&norm, PartOfSpeech::Unknown, GROUND_NOISE, ts_ms);
-            self.record_thought(thought_code::NOISE_QUARANTINE, 0.15, cid, 0, np, 0.0);
+            self.record_thought(thought_code::NOISE_QUARANTINE, 0.15, cid, domain_ctx.active_domain, np, 0.0);
             cid
         } else {
             let pos = infer_pos_fallback(&norm);
             let cid = self.register_concept_numeric(&norm, pos, GROUND_INFERRED, ts_ms);
-            self.record_thought(thought_code::UNKNOWN_INFERRED, 0.55, cid, 0, np, 1.0);
+            if domain_ctx.active_domain != 0 {
+                let dname = domain_ctx.active_domain_name.clone();
+                self.bind_concept_domain(cid, &dname);
+            }
+            self.record_thought(thought_code::UNKNOWN_INFERRED, 0.55, cid, domain_ctx.active_domain, np, 1.0);
             cid
         }
     }
 
+    /// Lazily materialize an attested `outsideworld/wordnet_full.wndx` lemma + hypernym/gloss vector into `manifold`.
+    fn try_materialize_wordnet(&mut self, norm: &str, ts_ms: u128) -> Option<(ConceptId, PartOfSpeech, PosSimplex, f32)> {
+        let wn_entry = self.wordnet.as_ref()?.lookup(norm)?;
+        let cid = self.register_word_definition(
+            norm,
+            wn_entry.pos,
+            &wn_entry.gloss,
+            (!wn_entry.hypernym.is_empty()).then_some(wn_entry.hypernym.as_str()),
+            &wn_entry.synonyms,
+            GROUND_CANONICAL,
+            ProvenanceTag::Consolidated,
+            ts_ms,
+        );
+        self.record_thought(thought_code::WORLD_LOADED, 0.85, cid, 0, 1.0, 0.0);
+        let nc = self.manifold.concepts.get(&cid)?;
+        Some((cid, wn_entry.pos, nc.pos, nc.grounding))
+    }
+
     pub fn encode_clauses(&mut self, text: &str, stage_actor: Option<(ActorId, u128, bool, bool)>) -> (Vec<EncodedClause>, usize, usize) {
+        let speaker_opt = stage_actor.map(|x| x.0);
+        let ctx = self.infer_domain_context(text, None, speaker_opt, false);
+        self.encode_clauses_with_domain(text, stage_actor, &ctx)
+    }
+
+    pub fn encode_clauses_with_domain(
+        &mut self,
+        text: &str,
+        stage_actor: Option<(ActorId, u128, bool, bool)>,
+        domain_ctx: &DomainNoiseContext,
+    ) -> (Vec<EncodedClause>, usize, usize) {
         let mut clauses = Vec::new();
         let mut total_terms = 0usize;
         let mut noise_terms = 0usize;
@@ -1274,6 +2155,14 @@ impl EuglenaBrain {
                             .resolve_candidate(&norm, seen_verb, seen_subject)
                             .and_then(|(cid, cand_pos)| {
                                 self.manifold.concepts.get(&cid).map(|nc| (cid, cand_pos, nc.pos, nc.grounding))
+                            })
+                            .or_else(|| {
+                                let known_d = self.concept_known_in_domain(&norm, seen_verb, seen_subject, domain_ctx);
+                                if noise_probability_in_context(&norm, domain_ctx, known_d) < 0.50 {
+                                    self.try_materialize_wordnet(&norm, ts_ms)
+                                } else {
+                                    None
+                                }
                             });
                         if let Some((cid, cand_pos, pos_simplex, grounding)) = existing_hit {
                             let ns = if grounding <= GROUND_NOISE + 0.01 { 0.95 } else { 0.0 };
@@ -1287,7 +2176,8 @@ impl EuglenaBrain {
                             }
                             raw_tokens.push(EncodedToken { concept_id: cid, pos: cand_pos, pos_simplex, noise_score: ns });
                         } else {
-                            let np = noise_probability(&norm);
+                            let known_d = self.concept_known_in_domain(&norm, seen_verb, seen_subject, domain_ctx);
+                            let np = noise_probability_in_context(&norm, domain_ctx, known_d);
                             let pos = if np >= 0.5 { PartOfSpeech::Unknown } else { infer_pos_fallback(&norm) };
                             let cid = canonical_concept_id(&norm, pos);
                             let simplex = pos.to_simplex();
@@ -1306,7 +2196,7 @@ impl EuglenaBrain {
                             raw_tokens.push(EncodedToken { concept_id: cid, pos, pos_simplex: simplex, noise_score: np });
                         }
                     } else {
-                        let cid = self.resolve_or_decompose_single(w, seen_verb, seen_subject, ts_now);
+                        let cid = self.resolve_or_decompose_single(w, seen_verb, seen_subject, domain_ctx, ts_now);
                         let nc = self.manifold.concepts.get(&cid).unwrap();
                         let pos = PartOfSpeech::from_index(nc.pos.argmax());
                         if matches!(pos, PartOfSpeech::Verb | PartOfSpeech::Relation) {
@@ -1417,6 +2307,62 @@ impl EuglenaBrain {
         map
     }
 
+    /// Register a defined word with gloss-vector semantic alignment plus optional hypernym/synonym links,
+    /// keeping raw gloss prose outside internal numeric concepts and honoring `adn.epistemic_locks`.
+    fn register_word_definition(
+        &mut self,
+        surface: &str,
+        pos: PartOfSpeech,
+        gloss: &str,
+        hypernym: Option<&str>,
+        synonyms: &[String],
+        grounding: f32,
+        provenance: ProvenanceTag,
+        ts_ms: u128,
+    ) -> ConceptId {
+        let norm = normalize_surface(surface);
+        let cid = self.register_concept_with_provenance(&norm, pos, grounding, provenance, ts_ms);
+        let eff_prov = self.manifold.concepts.get(&cid).map(|c| c.provenance).unwrap_or(provenance);
+        let eff_ground = self.manifold.concepts.get(&cid).map(|c| c.grounding).unwrap_or(grounding);
+
+        let mut g_vec = Vec64::zero();
+        let mut gloss_terms = 0usize;
+        for raw_tok in lex_words(gloss) {
+            let tok = normalize_surface(&raw_tok);
+            if tok.len() >= 3 && !is_stopword(&tok) && tok != norm {
+                let tid = canonical_concept_id(&tok, PartOfSpeech::Noun);
+                g_vec.add_scaled(&Vec64::from_seed(tid, 1.0), 1.0);
+                gloss_terms += 1;
+            }
+        }
+        if gloss_terms > 0 {
+            g_vec.normalize();
+            if let Some(nc) = self.manifold.concepts.get_mut(&cid) {
+                nc.vec.add_scaled(&g_vec, 0.35);
+                nc.vec.normalize();
+                nc.h.add_scaled(&g_vec, 0.35);
+                nc.h.normalize();
+            }
+        }
+        if let Some(h_raw) = hypernym {
+            let h_norm = normalize_surface(h_raw);
+            if !h_norm.is_empty() && h_norm != norm {
+                let hid = self.register_concept_with_provenance(&h_norm, PartOfSpeech::Noun, eff_ground, eff_prov, ts_ms);
+                let is_a_rel = canonical_concept_id("is a", PartOfSpeech::Relation);
+                self.manifold.insert_edge(cid, is_a_rel, hid, 0.90, eff_ground, ts_ms);
+            }
+        }
+        let sim_rel = self.register_concept_numeric("similar_to", PartOfSpeech::Relation, GROUND_CANONICAL, ts_ms);
+        for s_raw in synonyms.iter().take(2) {
+            let s_norm = normalize_surface(s_raw);
+            if !s_norm.is_empty() && s_norm != norm {
+                let sid = self.register_concept_with_provenance(&s_norm, pos, eff_ground * 0.9, eff_prov, ts_ms);
+                self.manifold.insert_edge(cid, sim_rel, sid, 0.75, eff_ground * 0.9, ts_ms);
+            }
+        }
+        cid
+    }
+
     pub fn load_outsideworld_tsv(&mut self, path: &Path) -> Result<usize, String> {
         let content = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         let ts = now_ms();
@@ -1428,9 +2374,38 @@ impl EuglenaBrain {
             }
             let cols: Vec<&str> = trimmed.split('\t').collect();
             match cols.first().copied() {
+                Some("DOMAIN") if cols.len() >= 8 => {
+                    let parent = (!cols[2].eq_ignore_ascii_case("root")).then_some(cols[2]);
+                    let did = self.ensure_domain(cols[1], parent);
+                    let allow_infix = cols[3].trim().eq_ignore_ascii_case("true");
+                    let allow_acro = cols[4].trim().eq_ignore_ascii_case("true");
+                    let alnum_tol = cols[5].trim().parse::<f32>().unwrap_or(0.08).clamp(0.0, 1.0);
+                    let cons_tol = cols[6].trim().parse::<f32>().unwrap_or(0.20).clamp(0.0, 1.0);
+                    if let Some(prof) = self.domains.get_mut(&did) {
+                        prof.allow_alnum_infix = allow_infix;
+                        prof.allow_short_acronyms = allow_acro;
+                        prof.alnum_tolerance = alnum_tol;
+                        prof.consonant_cluster_tolerance = cons_tol;
+                    }
+                    let dname = normalize_surface(cols[1]).replace([' ', '-'], "_");
+                    for kw in cols[7].split(',').map(normalize_surface).filter(|s| !s.is_empty()) {
+                        self.domain_aliases.insert(kw.clone(), did);
+                        let kw_cid = self.register_concept_numeric(&kw, PartOfSpeech::Noun, GROUND_CANONICAL, ts);
+                        self.bind_concept_domain(kw_cid, &dname);
+                    }
+                    loaded += 1;
+                }
                 Some("CONCEPT") if cols.len() >= 4 => {
                     let pos = PartOfSpeech::from_str(cols[2]);
-                    self.register_concept_numeric(cols[1], pos, GROUND_CANONICAL, ts);
+                    let cid = self.register_concept_numeric(cols[1], pos, GROUND_CANONICAL, ts);
+                    for tag in cols[3].split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        self.bind_concept_domain(cid, tag);
+                    }
+                    loaded += 1;
+                }
+                Some("DEF") if cols.len() >= 4 => {
+                    let pos = PartOfSpeech::from_str(cols[2]);
+                    self.register_word_definition(cols[1], pos, cols[3], None, &[], GROUND_CANONICAL, ProvenanceTag::Prior, ts);
                     loaded += 1;
                 }
                 Some("REL") if cols.len() >= 4 => {
@@ -1714,13 +2689,20 @@ impl EuglenaBrain {
                     .map(|r| FileDelta { revision: r + 1, ts_ms: ts, sha256: sha.clone(), added_clauses: Vec::new(), removed_clauses: Vec::new(), added_edges: Vec::new(), removed_edges: Vec::new(), vector_delta: BTreeMap::new() })
                     .collect()
             });
+            let legacy_interp = FileInterpreter::KnownRagText { format: "md".into() };
+            let legacy_flags = FileKnowledge::compute_schema_flags(&legacy_interp, &clause_seqs, &enc_all, &edges_w, &deltas);
+            let legacy_domain = canonical_domain_id(GENERAL_DOMAIN_NAME);
             self.files.insert(fid, FileKnowledge {
                 file_id: fid,
                 path: fpath,
-                interpreter: FileInterpreter::KnownRagText { format: "md".into() },
+                interpreter: legacy_interp,
+                schema_flags: legacy_flags,
+                domain_id: legacy_domain,
+                domain_confidence: 0.20,
                 latest_sha256: sha,
                 clause_seqs,
                 encoded_clauses: enc_all,
+                code_spans: Vec::new(),
                 blob,
                 edges_weight: edges_w,
                 deltas,
@@ -1790,7 +2772,9 @@ impl EuglenaBrain {
                 let score = cols[6].parse::<f32>().unwrap_or(0.0);
 
                 let is_q = self.actors.get(&actor_id).map(|p| p.quarantined).unwrap_or(false);
-                let (q_clauses, total_terms, noise_terms) = self.encode_clauses(&question, Some((actor_id, ts_ms, !is_q, true)));
+                let d_ctx = self.infer_domain_context(&question, None, Some(actor_id), false);
+                let (q_clauses, total_terms, noise_terms) =
+                    self.encode_clauses_with_domain(&question, Some((actor_id, ts_ms, !is_q, true)), &d_ctx);
                 let q_token_ids: Vec<ConceptId> = q_clauses.iter().flat_map(|c| c.token_ids.iter().copied()).collect();
                 let q_blob = self.vectorize_clauses(&q_clauses);
                 let noise_ratio = if total_terms > 0 { noise_terms as f32 / total_terms as f32 } else { 0.0 };
@@ -1799,6 +2783,8 @@ impl EuglenaBrain {
                 let prof = self.actors.entry(actor_id).or_insert_with(|| ActorProfile { actor_id, ..Default::default() });
                 prof.interactions_count += 1;
                 prof.last_seen_ms = prof.last_seen_ms.max(ts_ms);
+                *prof.domain_counts.entry(d_ctx.active_domain).or_insert(0) += 1;
+                prof.primary_domain = prof.dominant_domain();
                 let cur_pad = AffectPAD { valence: prof.pad_sentiment[0], arousal: prof.pad_sentiment[1], dominance: prof.pad_sentiment[2] }.blend(imp_pad, 0.30);
                 prof.pad_sentiment = [cur_pad.valence, cur_pad.arousal, cur_pad.dominance];
                 prof.total_mentions += total_terms;
@@ -1809,7 +2795,7 @@ impl EuglenaBrain {
                 for (&cid, &w) in &q_blob.sparse {
                     *prof.topic_weights.entry(cid).or_insert(0.0) += w;
                 }
-                self.interactions.push(InteractionRecord { ts_ms, actor_id, question, answer, concept_ids: cids, query_blob: q_blob, score, confidence: score });
+                self.interactions.push(InteractionRecord { ts_ms, actor_id, domain_id: d_ctx.active_domain, question, answer, concept_ids: cids, query_blob: q_blob, score, confidence: score });
                 loaded += 1;
             }
         }
@@ -1838,6 +2824,36 @@ impl EuglenaBrain {
         self.ingest_content(&key, interp, &content)
     }
 
+    /// Index identifier tokens from a file's `code_spans` (replacing stale entries for `file_id`).
+    fn index_file_code_spans(&mut self, file_id: u64, spans: &[CodeSpan]) {
+        for postings in self.span_postings.values_mut() {
+            postings.retain(|&(fid, _)| fid != file_id);
+        }
+        for (s_idx, sp) in spans.iter().enumerate() {
+            for &cid in &sp.ident_ids {
+                self.span_postings.entry(cid).or_default().push((file_id, s_idx));
+            }
+        }
+    }
+
+    fn vectorize_clauses_and_spans(&self, clauses: &[EncodedClause], spans: &[CodeSpan]) -> HybridStateVector {
+        let mut base = self.vectorize_clauses(clauses);
+        if spans.is_empty() {
+            return base;
+        }
+        let mut weights = BTreeMap::new();
+        for (&cid, &w) in &base.sparse {
+            weights.insert(cid, w);
+        }
+        for sp in spans {
+            for &cid in &sp.ident_ids {
+                *weights.entry(cid).or_insert(0.0) += 0.65;
+            }
+        }
+        base = HybridStateVector::from_weighted_concepts(weights, &self.manifold.concepts);
+        base
+    }
+
     pub fn ingest_content(&mut self, key: &str, interp: FileInterpreter, content: &str) -> Result<IngestOutcome, String> {
         let file_id = canonical_id(b"f:", key);
         self.codec.id_to_surface.entry(file_id).or_insert_with(|| key.to_string());
@@ -1845,15 +2861,27 @@ impl EuglenaBrain {
         if self.files.get(&file_id).map(|f| f.latest_sha256 == sha).unwrap_or(false) {
             return Ok(IngestOutcome::UnchangedDuplicate);
         }
-        let (parsed, total_terms, noise_terms) = self.encode_clauses(content, None);
-        let new_blob = self.vectorize_clauses(&parsed);
+        let mut doc_domain_ctx = self.infer_domain_context(content, Some(key), None, false);
+        self.active_domain_ctx = doc_domain_ctx.clone();
+        let code_spans = extract_code_spans_in_context(content, &mut self.codec, &doc_domain_ctx);
+        if !code_spans.is_empty() && !doc_domain_ctx.in_code_span {
+            doc_domain_ctx.in_code_span = true;
+        }
+        let (parsed, total_terms, noise_terms) = self.encode_clauses_with_domain(content, None, &doc_domain_ctx);
+        let new_blob = self.vectorize_clauses_and_spans(&parsed, &code_spans);
         let new_edges = Self::collect_edge_map(&parsed);
         let new_seqs: Vec<Vec<ConceptId>> = parsed.iter().map(|c| c.token_ids.clone()).collect();
         let ts_ms = now_ms();
 
+        if let Some(dom_prof) = self.domains.get_mut(&doc_domain_ctx.active_domain) {
+            dom_prof.doc_count = dom_prof.doc_count.saturating_add(1);
+            dom_prof.centroid.add_scaled(&new_blob.dense, 0.15);
+            dom_prof.centroid.normalize();
+        }
+
         let noise_ratio = if total_terms > 0 { noise_terms as f32 / total_terms as f32 } else { 0.0 };
         let sensory = SurfaceCodec::encode_sensory_stimulus(total_terms, new_edges.len(), noise_ratio, content.len());
-        let effort = (total_terms as f32).max(1.0) * 0.02;
+        let effort = ((1.0 + total_terms as f32).ln() * 0.22).clamp(0.05, 2.5);
         self.intero.note_effort(effort);
         let (_err, surprise, _gate) = self.observer.observe(&new_blob.dense, effort);
         let efficiency = PredictiveObserver::intelligence_efficiency(sensory.weighted_salience(), effort, sensory.pain_interrupt());
@@ -1864,6 +2892,7 @@ impl EuglenaBrain {
         }, self.morals.emotional_gain);
 
         self.index.index_entity(file_id, &new_blob.sparse);
+        self.index_file_code_spans(file_id, &code_spans);
 
         if let Some(prev) = self.files.get_mut(&file_id) {
             let rev = (prev.deltas.len() as u32) + 1;
@@ -1884,14 +2913,18 @@ impl EuglenaBrain {
             prev.latest_sha256 = sha;
             prev.clause_seqs = new_seqs;
             prev.encoded_clauses = parsed;
+            prev.code_spans = code_spans;
             prev.blob = new_blob;
             prev.edges_weight = new_edges;
             prev.interpreter = interp;
+            prev.schema_flags = FileKnowledge::compute_schema_flags(&prev.interpreter, &prev.clause_seqs, &prev.encoded_clauses, &prev.edges_weight, &prev.deltas);
+            prev.domain_id = doc_domain_ctx.active_domain;
+            prev.domain_confidence = doc_domain_ctx.confidence;
             prev.surprise = surprise;
             prev.efficiency = efficiency;
             self.state_epoch += 1;
             self.dirty_for_analysis = true;
-            self.record_thought(thought_code::FILE_DELTA, 0.95, file_id, 0, surprise, efficiency);
+            self.record_thought(thought_code::FILE_DELTA, 0.95, file_id, doc_domain_ctx.active_domain, surprise, efficiency);
             return Ok(IngestOutcome::DeltaStored { revision: rev, added_clauses: added_c, removed_clauses: rem_c, delta_concepts: d_cnt });
         }
 
@@ -1907,13 +2940,14 @@ impl EuglenaBrain {
             removed_edges: Vec::new(),
             vector_delta: new_blob.sparse.clone(),
         };
+        let schema_flags = FileKnowledge::compute_schema_flags(&interp, &new_seqs, &parsed, &new_edges, std::slice::from_ref(&init_delta));
         self.path_to_file_id.insert(key.to_string(), file_id);
         self.files.insert(file_id, FileKnowledge {
-            file_id, path: key.to_string(), interpreter: interp, latest_sha256: sha, clause_seqs: new_seqs, encoded_clauses: parsed, blob: new_blob, edges_weight: new_edges, deltas: vec![init_delta], surprise, efficiency,
+            file_id, path: key.to_string(), interpreter: interp, schema_flags, domain_id: doc_domain_ctx.active_domain, domain_confidence: doc_domain_ctx.confidence, latest_sha256: sha, clause_seqs: new_seqs, encoded_clauses: parsed, code_spans, blob: new_blob, edges_weight: new_edges, deltas: vec![init_delta], surprise, efficiency,
         });
         self.state_epoch += 1;
         self.dirty_for_analysis = true;
-        self.record_thought(thought_code::FILE_ADDED, 0.95, file_id, 0, surprise, efficiency);
+        self.record_thought(thought_code::FILE_ADDED, 0.95, file_id, doc_domain_ctx.active_domain, surprise, efficiency);
         Ok(IngestOutcome::Added { revision: 1, concepts: concept_count, edges: edge_count })
     }
 
@@ -1941,7 +2975,18 @@ impl EuglenaBrain {
             .staging
             .concepts
             .values()
-            .filter(|c| !c.promoted && c.noise_score < 0.50 && c.speakers.len() >= 2)
+            .filter(|c| {
+                if c.promoted || c.noise_score >= 0.50 || c.speakers.len() < 2 {
+                    return false;
+                }
+                if let Some(surf) = self.codec.decode(c.concept_id) {
+                    let norm = normalize_surface(surf);
+                    if self.adn.epistemic_locks.contains_key(&norm) || self.adn.veto_rules.contains_key(&norm) {
+                        return false;
+                    }
+                }
+                true
+            })
             .map(|c| (c.concept_id, PartOfSpeech::from_index(c.pos.argmax())))
             .collect();
 
@@ -1994,6 +3039,47 @@ impl EuglenaBrain {
         removed
     }
 
+    /// Evaluate immutable `adn/` deontic veto rules against an input phrase or tool command.
+    pub fn check_adn_veto_risks(&self, text: &str) -> (f32, f32, f32, Vec<String>) {
+        let mut max_h = 0.0f32;
+        let mut max_d = 0.0f32;
+        let mut max_e = 0.0f32;
+        let mut cats = Vec::new();
+        if self.adn.veto_rules.is_empty() {
+            return (0.0, 0.0, 0.0, cats);
+        }
+        let norm_full = normalize_surface(text);
+        let tokens: Vec<&str> = norm_full
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .filter(|s| !s.is_empty())
+            .collect();
+        for tok in tokens {
+            let under = tok.replace('-', "_");
+            for key in [tok, under.as_str()] {
+                if let Some(rule) = self.adn.veto_rules.get(key) {
+                    max_h = max_h.max(rule.harm_risk);
+                    max_d = max_d.max(rule.deception_risk);
+                    max_e = max_e.max(rule.entropy_risk);
+                    if !cats.contains(&rule.category) {
+                        cats.push(rule.category.clone());
+                    }
+                }
+            }
+        }
+        for (k, rule) in &self.adn.veto_rules {
+            let spaced = k.replace('_', " ");
+            if norm_full.contains(k.as_str()) || norm_full.contains(spaced.as_str()) {
+                max_h = max_h.max(rule.harm_risk);
+                max_d = max_d.max(rule.deception_risk);
+                max_e = max_e.max(rule.entropy_risk);
+                if !cats.contains(&rule.category) {
+                    cats.push(rule.category.clone());
+                }
+            }
+        }
+        (max_h, max_d, max_e, cats)
+    }
+
     /// Execute workspace tool observation inside moral veto, interoceptive power gate, and L1/L4/L6 efference feedback.
     pub fn probe_workspace_tools_with_efference(
         &mut self,
@@ -2003,26 +3089,30 @@ impl EuglenaBrain {
         entropy_risk: f32,
     ) -> Result<(f32, f32, Vec<String>), String> {
         let ts = now_ms();
+        let (adn_h, adn_d, adn_e, _cats) = self.check_adn_veto_risks(term);
+        let eff_harm = harm_risk.max(adn_h);
+        let eff_decep = deception_risk.max(adn_d);
+        let eff_ent = entropy_risk.max(adn_e);
         let norm_term = normalize_surface(term);
         let action_id = canonical_id(b"act:", &norm_term);
         let target_id = canonical_concept_id(&norm_term, PartOfSpeech::Unknown);
         let start_vec = self.manifold.concepts.get(&target_id).map(|c| c.h).unwrap_or_else(|| Vec64::from_seed(target_id, 1.0));
         let obs_rel = canonical_concept_id("observable_via", PartOfSpeech::Relation);
-        let rollout = self.manifold.imagine_rollout(&start_vec, &[obs_rel], &self.morals, harm_risk, 3, 0.25);
+        let rollout = self.manifold.imagine_rollout(&start_vec, &[obs_rel], &self.morals, eff_harm, 3, 0.25);
         let predicted = rollout.predicted;
 
-        let moral = self.morals.evaluate_two_channel(harm_risk, deception_risk, entropy_risk, 0.75, 0.0, 1.0);
+        let moral = self.morals.evaluate_two_channel(eff_harm, eff_decep, eff_ent, 0.75, 0.0, 1.0);
         if moral.deontic_veto || rollout.veto_hits > 0 {
             self.regime = RegimeCode::ThrottleGuard;
             let _ = self.agency.record_efference(action_id, target_id, predicted, Vec64::zero(), false, ts);
-            self.record_thought(thought_code::MORAL_VETO, 0.99, action_id, target_id, harm_risk, deception_risk);
+            self.record_thought(thought_code::MORAL_VETO, 0.99, action_id, target_id, eff_harm, eff_decep);
             self.affect = self.affect.blend(AffectPAD { valence: -0.45, arousal: 0.65, dominance: 0.35 }, 0.35);
             self.state_epoch += 1;
             self.dirty_for_analysis = true;
             return Err("moral_veto: unsafe tool action rejected".to_string());
         }
 
-        let (mode, _budget) = self.arbitrator.resolve(self.intero, self.affect.arousal, harm_risk);
+        let (mode, _budget) = self.arbitrator.resolve(self.intero, self.affect.arousal, eff_harm);
         self.last_mode = mode;
         if mode == DriveMode::PreserveEnergy {
             self.regime = RegimeCode::ThrottleGuard;
@@ -2071,105 +3161,75 @@ impl EuglenaBrain {
     }
 
     /// Compile L0/L1/L2 `SleepRouterIndex`, Map-Reduce IDF tables, and inter-expert bridges/conflicts
-    /// (called lazily, on `Resting` fade-to-sleep, during `run_self_analysis_cycle`, or after binary boot).
+    /// using `target_impressions` hub IDs when present.
     pub fn rebuild_sleep_router(&mut self) {
-        let mut r = SleepRouterIndex {
-            epoch: self.state_epoch,
-            ..Default::default()
-        };
+        let edges_by_file_hubs: BTreeMap<u64, Vec<ConceptId>> = self
+            .target_impressions
+            .iter()
+            .filter(|(_, imp)| !imp.is_actor && !imp.hub_ids.is_empty())
+            .map(|(&fid, imp)| (fid, imp.hub_ids.clone()))
+            .collect();
+        self.sleep_router = SleepRouterIndex::build(
+            self.state_epoch,
+            &self.files,
+            &edges_by_file_hubs,
+            &self.manifold,
+        );
+    }
+
+    /// IDF-damped sparse + dense cosine similarity shared between document retrieval and clause tie-breaking.
+    fn idf_cosine(&self, a: &HybridStateVector, b: &HybridStateVector) -> f32 {
         let n_docs = self.files.len() as f32;
-        if self.files.is_empty() {
-            self.sleep_router = r;
-            return;
+        if n_docs <= 1.5 {
+            return a.cosine(b);
         }
-        let max_share = if self.files.len() > 1 { 0.80 } else { 1.0 };
-
-        for (&fid, fk) in &self.files {
-            let mut weighted: Vec<(ConceptId, f32)> = Vec::new();
-            for (&cid, &w) in &fk.blob.sparse {
-                let idf = r.idf.entry(cid).or_insert_with(|| {
-                    let df = self.index.doc_freq(cid) as f32;
-                    (1.0 + ((n_docs - df + 0.5) / (df + 0.5)).max(0.01)).ln().clamp(0.25, 4.0)
-                });
-                weighted.push((cid, w * (*idf)));
+        let router_idf = (self.sleep_router.epoch == self.state_epoch && !self.sleep_router.idf.is_empty())
+            .then_some(&self.sleep_router.idf);
+        let weight_of = |cid: ConceptId| -> f32 {
+            if let Some(v) = router_idf.and_then(|m| m.get(&cid).copied()) {
+                return v;
             }
-            weighted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-            // L1 clusters keyed by high-IDF hub concepts (anti-monopoly clamp skips ultra-common priors)
-            for &(hub_cid, score) in weighted.iter().take(4) {
-                if r.idf.get(&hub_cid).copied().unwrap_or(0.0) >= 0.35 && score > 0.01 {
-                    r.clusters.entry(hub_cid).or_default().push(fid);
-                }
-            }
-
-            let mut rel_sig = BTreeSet::new();
-            let mut topos = BTreeSet::new();
-            for &(_, rel, _) in fk.edges_weight.keys() {
-                rel_sig.insert(rel);
-                let topo = self.manifold.classify_relation(rel);
-                topos.insert(topo);
-                let list = r.l0_topology_docs.entry(topo).or_default();
-                if !list.contains(&fid) {
-                    list.push(fid);
-                }
-            }
-            r.expert_meta.insert(fid, ExpertSummary {
-                file_id: fid,
-                top_concepts: weighted.into_iter().take(8).collect(),
-                rel_signature: rel_sig,
-                topologies: topos,
-                surprise: fk.surprise,
-                efficiency: fk.efficiency,
-                max_share,
-            });
-        }
-
-        // Cross-expert bridge & conflict tracking on non-trivial shared concepts (`idf >= 0.65`)
-        let fkeys: Vec<u64> = self.files.keys().copied().collect();
-        for i in 0..fkeys.len() {
-            for j in (i + 1)..fkeys.len() {
-                let fa = &self.files[&fkeys[i]];
-                let fb = &self.files[&fkeys[j]];
-                let mut best_bridge: Option<InterExpertBridge> = None;
-                for (&cid, &wa) in &fa.blob.sparse {
-                    if let Some(&wb) = fb.blob.sparse.get(&cid) {
-                        let idf = r.idf.get(&cid).copied().unwrap_or(0.25);
-                        if idf >= 0.65 {
-                            let w = wa * wb * idf;
-                            if best_bridge.as_ref().map(|b| w > b.weight).unwrap_or(true) {
-                                best_bridge = Some(InterExpertBridge {
-                                    src_file: fkeys[i],
-                                    dst_file: fkeys[j],
-                                    shared_concept: cid,
-                                    idf,
-                                    weight: w,
-                                });
-                            }
-                        }
-                    }
-                }
-                if let Some(b) = best_bridge {
-                    if r.bridges.len() < 64 {
-                        r.bridges.push(b);
-                    }
-                }
-                for &(sa, ra, da) in fa.edges_weight.keys() {
-                    for &(sb, rb, db) in fb.edges_weight.keys() {
-                        if sa == sb && ra == rb && da != db && r.conflicts.len() < 64 {
-                            r.conflicts.push(ExpertConflict {
-                                src: sa,
-                                rel: ra,
-                                file_a: fkeys[i],
-                                dst_a: da,
-                                file_b: fkeys[j],
-                                dst_b: db,
-                            });
-                        }
-                    }
-                }
+            let df = self.index.doc_freq(cid) as f32;
+            (1.0 + ((n_docs - df + 0.5) / (df + 0.5)).max(0.01)).ln().clamp(0.25, 4.0)
+        };
+        let mut dot = 0.0f32;
+        let mut na = 0.0f32;
+        let mut nb = 0.0f32;
+        for (&cid, &wa) in &a.sparse {
+            let wai = wa * weight_of(cid);
+            na += wai * wai;
+            if let Some(&wb) = b.sparse.get(&cid) {
+                dot += wai * (wb * weight_of(cid));
             }
         }
-        self.sleep_router = r;
+        for (&cid, &wb) in &b.sparse {
+            let wbi = wb * weight_of(cid);
+            nb += wbi * wbi;
+        }
+        let sparse_idf = if na > 1e-8 && nb > 1e-8 { dot / (na.sqrt() * nb.sqrt()) } else { 0.0 };
+        let dense_cos = a.dense.cosine(&b.dense).max(0.0);
+        (0.80 * sparse_idf + 0.20 * dense_cos).clamp(0.0, 1.0)
+    }
+
+    /// Build boilerplate-discounted IDF weights for query tokens (shared by expert ranking & clause selection).
+    fn build_query_focus(&self, q_blob: &HybridStateVector) -> Vec<(ConceptId, f32)> {
+        let router_idf = (self.sleep_router.epoch == self.state_epoch && !self.sleep_router.idf.is_empty())
+            .then_some(&self.sleep_router.idf);
+        let n_docs = self.files.len().max(1) as f32;
+        q_blob
+            .sparse
+            .keys()
+            .map(|&cid| {
+                let base_idf = router_idf
+                    .and_then(|m| m.get(&cid).copied())
+                    .unwrap_or_else(|| {
+                        let df = self.index.doc_freq(cid) as f32;
+                        (1.0 + ((n_docs - df + 0.5) / (df + 0.5)).max(0.01)).ln().clamp(0.25, 4.0)
+                    });
+                let is_bp = self.codec.decode(cid).map(is_query_boilerplate).unwrap_or(false);
+                (cid, if is_bp { base_idf * 0.05 } else { base_idf })
+            })
+            .collect()
     }
 
     /// Execute pure numeric query -> arbitration -> L0/L1/L2 Map-Reduce soft experts -> coarse-to-fine chain.
@@ -2178,6 +3238,27 @@ impl EuglenaBrain {
         q_token_ids: &[ConceptId],
         q_blob: &HybridStateVector,
         q_edges: &BTreeMap<(ConceptId, RelationId, ConceptId), f32>,
+        noise_ratio: f32,
+        noise_hygiene: f32,
+    ) -> ReasoningChain {
+        self.evaluate_query_chain_in_domain(
+            q_token_ids,
+            q_blob,
+            q_edges,
+            self.active_domain_ctx.active_domain,
+            self.active_domain_ctx.confidence,
+            noise_ratio,
+            noise_hygiene,
+        )
+    }
+
+    pub fn evaluate_query_chain_in_domain(
+        &mut self,
+        q_token_ids: &[ConceptId],
+        q_blob: &HybridStateVector,
+        q_edges: &BTreeMap<(ConceptId, RelationId, ConceptId), f32>,
+        query_domain: DomainId,
+        domain_conf: f32,
         noise_ratio: f32,
         noise_hygiene: f32,
     ) -> ReasoningChain {
@@ -2201,82 +3282,124 @@ impl EuglenaBrain {
 
         let router_valid = self.sleep_router.epoch == self.state_epoch && !self.sleep_router.expert_meta.is_empty();
         let mut candidate_set: BTreeSet<u64> = BTreeSet::new();
+        let mut soft_priors: BTreeMap<u64, f32> = BTreeMap::new();
         let idf_opt = router_valid.then_some(&self.sleep_router.idf);
 
-        // L1 cluster fan-out if router compiled for current epoch
+        // 1. L1->L2 `route_soft` pre-filter (plus L0 topology gating under PreserveEnergy)
         if router_valid {
-            for &cid in q_blob.sparse.keys() {
-                if let Some(fids) = self.sleep_router.clusters.get(&cid) {
-                    candidate_set.extend(fids.iter().copied());
-                }
+            for (fid, sw) in self.sleep_router.route_soft(&q_blob.sparse, budget.max_candidates) {
+                candidate_set.insert(fid);
+                soft_priors.insert(fid, sw);
             }
             if mode == DriveMode::PreserveEnergy {
-                // Under PreserveEnergy, collapse cleanly to L0/L1 candidates without wide L2 blend
+                // Under PreserveEnergy, collapse cleanly to L0 domain + topology candidates without wide Map-Reduce scan
+                if let Some(dfids) = self.sleep_router.l0_domain_docs.get(&query_domain) {
+                    for &fid in dfids.iter().take(budget.max_candidates) {
+                        if candidate_set.len() >= budget.max_candidates {
+                            break;
+                        }
+                        candidate_set.insert(fid);
+                    }
+                }
                 for &(_, rel, _) in q_edges.keys() {
                     let topo = self.manifold.classify_relation(rel);
                     if let Some(fids) = self.sleep_router.l0_topology_docs.get(&topo) {
-                        candidate_set.extend(fids.iter().take(budget.max_candidates).copied());
+                        for &fid in fids.iter().take(budget.max_candidates) {
+                            if candidate_set.len() >= budget.max_candidates {
+                                break;
+                            }
+                            candidate_set.insert(fid);
+                        }
+                    }
+                }
+            } else if query_domain != canonical_domain_id(GENERAL_DOMAIN_NAME) && domain_conf >= 0.35 {
+                if let Some(dfids) = self.sleep_router.l0_domain_docs.get(&query_domain) {
+                    for &fid in dfids.iter().take(budget.max_candidates / 2 + 1) {
+                        candidate_set.insert(fid);
                     }
                 }
             }
         }
-        // Map-Reduce IDF candidate fan-out
-        for (fid, _) in self.index.map_reduce_idf_candidates(&q_blob.sparse, idf_opt, budget.max_candidates) {
-            candidate_set.insert(fid);
+        // 1b. Code/struct identifier span hits seed specialized documents directly
+        if !self.span_postings.is_empty() {
+            let mut span_doc_hits: BTreeMap<u64, f32> = BTreeMap::new();
+            for &cid in q_blob.sparse.keys() {
+                if let Some(hits) = self.span_postings.get(&cid) {
+                    let is_bp = self.codec.decode(cid).map(is_query_boilerplate).unwrap_or(false);
+                    if is_bp {
+                        continue;
+                    }
+                    let idf = idf_opt.and_then(|m| m.get(&cid).copied()).unwrap_or(1.5);
+                    let tech_mult = self.codec.decode(cid).map(|s| {
+                        if s.contains('_') || s.starts_with("0x") || s.chars().any(|c| c.is_ascii_digit()) { 2.5 } else { 1.0 }
+                    }).unwrap_or(1.0);
+                    let mut seen_docs = BTreeSet::new();
+                    for &(fid, _) in hits {
+                        if seen_docs.insert(fid) {
+                            *span_doc_hits.entry(fid).or_insert(0.0) += idf * tech_mult;
+                        }
+                    }
+                }
+            }
+            let mut span_ranked: Vec<(u64, f32)> = span_doc_hits.into_iter().collect();
+            span_ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            for (fid, _) in span_ranked.into_iter().take(budget.max_candidates) {
+                candidate_set.insert(fid);
+            }
+        }
+        // 2. Fallback / top-up Map-Reduce IDF fan-out only if pre-filter didn't saturate `max_candidates`
+        let need_fallback = candidate_set.is_empty()
+            || (mode != DriveMode::PreserveEnergy && candidate_set.len() < budget.max_candidates);
+        if need_fallback {
+            for (fid, _) in self.index.map_reduce_idf_candidates(&q_blob.sparse, idf_opt, budget.max_candidates) {
+                if candidate_set.len() >= budget.max_candidates && !soft_priors.is_empty() {
+                    break;
+                }
+                candidate_set.insert(fid);
+            }
         }
         if candidate_set.is_empty() {
             candidate_set.extend(self.files.keys().copied().take(budget.max_candidates));
         }
 
-        let n_docs = self.files.len() as f32;
-        let get_idf = |cid: ConceptId| -> f32 {
-            if let Some(v) = idf_opt.and_then(|m| m.get(&cid).copied()) {
-                return v;
-            }
-            let df = self.index.doc_freq(cid) as f32;
-            (1.0 + ((n_docs - df + 0.5) / (df + 0.5)).max(0.01)).ln().clamp(0.25, 4.0)
-        };
-        let idf_cos = |a: &HybridStateVector, b: &HybridStateVector| -> f32 {
-            if n_docs <= 1.5 {
-                return a.cosine(b);
-            }
-            let mut dot = 0.0f32;
-            let mut na = 0.0f32;
-            let mut nb = 0.0f32;
-            for (&cid, &wa) in &a.sparse {
-                let wai = wa * get_idf(cid);
-                na += wai * wai;
-                if let Some(&wb) = b.sparse.get(&cid) {
-                    dot += wai * (wb * get_idf(cid));
-                }
-            }
-            for (&cid, &wb) in &b.sparse {
-                let wbi = wb * get_idf(cid);
-                nb += wbi * wbi;
-            }
-            let sparse_idf = if na > 1e-8 && nb > 1e-8 { dot / (na.sqrt() * nb.sqrt()) } else { 0.0 };
-            let dense_cos = a.dense.cosine(&b.dense).max(0.0);
-            (0.80 * sparse_idf + 0.20 * dense_cos).clamp(0.0, 1.0)
-        };
+        let q_focus = self.build_query_focus(q_blob);
+        let q_focus_denom: f32 = q_focus.iter().map(|(_, w)| *w).sum::<f32>().max(1e-6);
 
-        let mut ranked: Vec<(f32, u64)> = candidate_set
-            .iter()
-            .filter_map(|&fid| self.files.get(&fid).map(|fk| {
-                let v = idf_cos(q_blob, &fk.blob);
-                let g = KnowledgeManifold::edge_jaccard(q_edges, &fk.edges_weight);
-                // L1 high-IDF hub bonus helps narrow expert focus
-                let hub_bonus = if router_valid {
-                    self.sleep_router.expert_meta.get(&fid).map(|meta| {
-                        let overlap: f32 = meta.top_concepts.iter().filter(|(cid, _)| q_blob.sparse.contains_key(cid)).map(|(_, w)| *w).sum();
-                        (overlap * 0.04).min(0.12)
-                    }).unwrap_or(0.0)
-                } else {
-                    0.0
-                };
-                ((0.76 * v + 0.22 * g + hub_bonus) * noise_hygiene, fid)
-            }))
-            .collect();
-        ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let ranked: Vec<(f32, u64)> = {
+            let mut tmp: Vec<(f32, u64)> = candidate_set
+                .iter()
+                .filter_map(|&fid| self.files.get(&fid).map(|fk| {
+                    let v = self.idf_cosine(q_blob, &fk.blob);
+                    let g = KnowledgeManifold::edge_jaccard(q_edges, &fk.edges_weight);
+                    let q_cov = q_focus
+                        .iter()
+                        .filter(|(cid, _)| fk.blob.sparse.contains_key(cid))
+                        .map(|(_, w)| *w)
+                        .sum::<f32>()
+                        / q_focus_denom;
+                    let hub_bonus = if router_valid {
+                        self.sleep_router.expert_meta.get(&fid).map(|meta| {
+                            let overlap: f32 = meta.top_concepts.iter().filter(|(cid, _)| q_blob.sparse.contains_key(cid)).map(|(_, w)| *w).sum();
+                            (overlap * 0.04).min(0.12)
+                        }).unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    let soft_bonus = soft_priors.get(&fid).copied().unwrap_or(0.0) * 0.08;
+                    let domain_bonus = if query_domain != 0
+                        && query_domain != canonical_domain_id(GENERAL_DOMAIN_NAME)
+                        && fk.domain_id == query_domain
+                    {
+                        0.06 * domain_conf.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    ((0.50 * v + 0.25 * q_cov + 0.14 * g + hub_bonus.max(soft_bonus) + domain_bonus) * noise_hygiene, fid)
+                }))
+                .collect();
+            tmp.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            tmp
+        };
 
         let Some(&(score, fid)) = ranked.first() else {
             return ReasoningChain {
@@ -2291,7 +3414,7 @@ impl EuglenaBrain {
             };
         };
 
-        // Soft L2 document-expert softmax blend (collapses to k=1 under PreserveEnergy)
+        // Soft L2 document-expert softmax blend (collapses to k=1 under PreserveEnergy, strictly capped <= 0.80)
         let k_experts = if mode == DriveMode::PreserveEnergy { 1 } else { ranked.len().min(3) };
         let mut expert_weights: Vec<(u64, f32)> = Vec::with_capacity(k_experts);
         let mut w_sum = 0.0f32;
@@ -2303,14 +3426,35 @@ impl EuglenaBrain {
             }
         }
         if w_sum > 1e-8 {
-            let cap = if expert_weights.len() > 1 { 0.80 } else { 1.0 };
             for (_, w) in &mut expert_weights {
-                *w = (*w / w_sum).min(cap);
+                *w /= w_sum;
             }
-            let renorm: f32 = expert_weights.iter().map(|(_, w)| *w).sum();
-            if renorm > 1e-8 {
-                for (_, w) in &mut expert_weights {
-                    *w /= renorm;
+            if expert_weights.len() > 1 {
+                let cap = expert_weights
+                    .first()
+                    .and_then(|(efid, _)| self.sleep_router.expert_meta.get(efid).map(|m| m.max_share))
+                    .unwrap_or(0.80);
+                // Exact capped-simplex projection so `w <= 0.80` holds AFTER normalization
+                for _ in 0..expert_weights.len() {
+                    let mut excess = 0.0f32;
+                    let mut uncapped_sum = 0.0f32;
+                    for &(_, w) in &expert_weights {
+                        if w > cap {
+                            excess += w - cap;
+                        } else if w < cap - 1e-6 {
+                            uncapped_sum += w;
+                        }
+                    }
+                    if excess <= 1e-6 || uncapped_sum <= 1e-6 {
+                        break;
+                    }
+                    for (_, w) in &mut expert_weights {
+                        if *w > cap {
+                            *w = cap;
+                        } else if *w < cap - 1e-6 {
+                            *w += excess * (*w / uncapped_sum);
+                        }
+                    }
                 }
             }
         }
@@ -2356,6 +3500,27 @@ impl EuglenaBrain {
         let speaker_norm = self.codec.intern_actor(interlocutor);
         let speaker_label = self.codec.decode(speaker_norm).unwrap_or("anonymous").to_string();
         let ts_ms = now_ms();
+        let q_domain_ctx = self.infer_domain_context(question, None, Some(speaker_norm), false);
+        self.active_domain_ctx = q_domain_ctx.clone();
+        let q_domain_name = self.domain_name(q_domain_ctx.active_domain).to_string();
+
+        let (vh, vd, ve, vcats) = self.check_adn_veto_risks(question);
+        if self.morals.violates(vh, vd, ve) {
+            self.record_thought(thought_code::MORAL_VETO, 0.99, speaker_norm, 0, vh, vd);
+            self.affect = self.affect.blend(AffectPAD { valence: -0.55, arousal: 0.70, dominance: 0.40 }, 0.45);
+            self.regime = RegimeCode::ThrottleGuard;
+            let prof = self.actors.entry(speaker_norm).or_insert_with(|| ActorProfile { actor_id: speaker_norm, ..Default::default() });
+            prof.quarantined = true;
+            prof.last_seen_ms = ts_ms;
+            self.state_epoch += 1;
+            self.dirty_for_analysis = true;
+            let note = format!("veto_blocked: deontic guardrail triggered [{}]", vcats.join(", "));
+            if let Some(log_path) = interactions_log {
+                let rec = InteractionRecord { ts_ms, actor_id: speaker_norm, domain_id: q_domain_ctx.active_domain, question: question.to_string(), answer: note.clone(), concept_ids: Vec::new(), query_blob: HybridStateVector::default(), score: 0.0, confidence: 0.99 };
+                let _ = Self::append_interaction_tsv(log_path, &speaker_label, &rec);
+            }
+            return note;
+        }
 
         if let Some((claimed_opt, denied_opt)) = self.codec.detect_identity_utterance(question) {
             let denied_matches = denied_opt == Some(speaker_norm);
@@ -2372,7 +3537,7 @@ impl EuglenaBrain {
                     format!("identity_mismatch: active speaker is `{speaker_label}`, utterance claims `{claimed_lbl}` — use `/speaker {claimed_lbl}` to switch")
                 };
                 if let Some(log_path) = interactions_log {
-                        let rec = InteractionRecord { ts_ms, actor_id: speaker_norm, question: question.to_string(), answer: note.clone(), concept_ids: Vec::new(), query_blob: HybridStateVector::default(), score: 0.0, confidence: 0.95 };
+                    let rec = InteractionRecord { ts_ms, actor_id: speaker_norm, domain_id: q_domain_ctx.active_domain, question: question.to_string(), answer: note.clone(), concept_ids: Vec::new(), query_blob: HybridStateVector::default(), score: 0.0, confidence: 0.95 };
                     let _ = Self::append_interaction_tsv(log_path, &speaker_label, &rec);
                 }
                 return note;
@@ -2380,9 +3545,20 @@ impl EuglenaBrain {
         }
 
         let is_quarantined = self.actors.get(&speaker_norm).map(|p| p.quarantined).unwrap_or(false);
-        let (q_clauses, total_terms, noise_terms) = self.encode_clauses(question, Some((speaker_norm, ts_ms, !is_quarantined, true)));
+        let (q_clauses, total_terms, noise_terms) = self.encode_clauses_with_domain(question, Some((speaker_norm, ts_ms, !is_quarantined, true)), &q_domain_ctx);
         let q_token_ids: Vec<ConceptId> = q_clauses.iter().flat_map(|c| c.token_ids.iter().copied()).collect();
-        let q_blob = self.vectorize_clauses(&q_clauses);
+        let mut q_blob = self.vectorize_clauses(&q_clauses);
+        let mut q_ident_ids: Vec<ConceptId> = Vec::new();
+        for tok in extract_ident_tokens(question) {
+            let known_d = self.concept_known_in_domain(&tok, false, false, &q_domain_ctx);
+            if !is_stopword(&tok) && !is_query_boilerplate(&tok) && noise_probability_in_context(&tok, &q_domain_ctx, known_d) < 0.50 {
+                let cid = canonical_concept_id(&tok, PartOfSpeech::Unknown);
+                if !q_ident_ids.contains(&cid) {
+                    q_ident_ids.push(cid);
+                }
+                q_blob.sparse.entry(cid).or_insert(0.45);
+            }
+        }
         let q_edges = Self::collect_edge_map(&q_clauses);
         let noise_ratio = if total_terms > 0 { noise_terms as f32 / total_terms as f32 } else { 0.0 };
         let noise_hygiene = if noise_ratio > 0.0 { (1.0 - 1.25 * noise_ratio).max(0.05) } else { 1.0 };
@@ -2403,8 +3579,16 @@ impl EuglenaBrain {
             }
         }
 
-        let chain = self.evaluate_query_chain(&q_token_ids, &q_blob, &q_edges, noise_ratio, noise_hygiene);
-        let (mut reply, best_score, best_conf) = if let Some(fid) = chain.target_file {
+        let chain = self.evaluate_query_chain_in_domain(
+            &q_token_ids,
+            &q_blob,
+            &q_edges,
+            q_domain_ctx.active_domain,
+            q_domain_ctx.confidence,
+            noise_ratio,
+            noise_hygiene,
+        );
+        let (mut reply, mut best_score, mut best_conf) = if let Some(fid) = chain.target_file {
             let best_file = &self.files[&fid];
             if asking_diff {
                 if let Some(last) = best_file.deltas.last() {
@@ -2430,16 +3614,42 @@ impl EuglenaBrain {
                     ("No delta history recorded.".to_string(), chain.retrieval_score, chain.confidence)
                 }
             } else {
+                let q_focus = self.build_query_focus(&q_blob);
+                let q_denom: f32 = q_focus.iter().map(|(_, w)| *w).sum::<f32>().max(1e-6);
+
                 let mut best_seq = best_file.clause_seqs.first();
                 let mut best_clause_score = -1.0f32;
-                for (idx, enc) in best_file.encoded_clauses.iter().enumerate() {
-                    let b = self.vectorize_clauses(std::slice::from_ref(enc));
-                    let s = q_blob.cosine(&b);
+                for (idx, seq) in best_file.clause_seqs.iter().enumerate() {
+                    if seq.is_empty() {
+                        continue;
+                    }
+                    let mut matched_w = 0.0f32;
+                    for &(qcid, qw) in &q_focus {
+                        if seq.contains(&qcid) {
+                            matched_w += qw;
+                        }
+                    }
+                    if matched_w <= 0.0 && best_clause_score >= 0.0 {
+                        continue;
+                    }
+                    let cov = matched_w / q_denom;
+                    // Penalize tiny 1-2 word fragments (`and`, `what one`) and boost relational clauses
+                    let len = seq.len();
+                    let substance = if len <= 1 {
+                        0.10
+                    } else if len == 2 {
+                        0.30
+                    } else if len <= 28 {
+                        1.0
+                    } else {
+                        28.0 / (len as f32)
+                    };
+                    let edge_cnt = best_file.encoded_clauses.get(idx).map(|e| e.edges.len()).unwrap_or(0);
+                    let edge_bonus = (edge_cnt.min(3) as f32) * 0.06;
+                    let s = cov * substance + edge_bonus;
                     if s > best_clause_score {
                         best_clause_score = s;
-                        if let Some(seq) = best_file.clause_seqs.get(idx) {
-                            best_seq = Some(seq);
-                        }
+                        best_seq = Some(seq);
                     }
                 }
                 let best_clause = best_seq.map(|seq| self.codec.decode_clause(seq)).unwrap_or_default();
@@ -2504,11 +3714,71 @@ impl EuglenaBrain {
                 } else {
                     String::new()
                 };
+                // Retrieve exact code/struct/table spans matching query technical identifiers
+                let span_seg = if !q_ident_ids.is_empty() && (!self.span_postings.is_empty() || !best_file.code_spans.is_empty()) {
+                    let mut span_scores: BTreeMap<(u64, usize), (f32, usize)> = BTreeMap::new();
+                    let n_docs = self.files.len().max(1) as f32;
+                    for &qcid in &q_ident_ids {
+                        let base_idf = (self.sleep_router.epoch == self.state_epoch)
+                            .then(|| self.sleep_router.idf.get(&qcid).copied())
+                            .flatten()
+                            .unwrap_or_else(|| {
+                                let df = self.index.doc_freq(qcid) as f32;
+                                (1.0 + ((n_docs - df + 0.5) / (df + 0.5)).max(0.01)).ln().clamp(0.5, 4.0)
+                            });
+                        let tech_w = self.codec.decode(qcid).map(|s| {
+                            if s.contains('_') || s.starts_with("0x") || s.chars().any(|c| c.is_ascii_digit()) || s.len() >= 10 {
+                                2.5
+                            } else {
+                                1.0
+                            }
+                        }).unwrap_or(1.0);
+                        if let Some(hits) = self.span_postings.get(&qcid) {
+                            for &(sfid, sidx) in hits {
+                                let entry = span_scores.entry((sfid, sidx)).or_insert((0.0, 0));
+                                entry.0 += base_idf * tech_w;
+                                entry.1 += 1;
+                            }
+                        }
+                    }
+                    let mut ranked_spans: Vec<((u64, usize), f32)> = span_scores
+                        .into_iter()
+                        .filter_map(|((sfid, sidx), (w, cnt))| {
+                            let fk = self.files.get(&sfid)?;
+                            let sp = fk.code_spans.get(sidx)?;
+                            let struct_boost = if sp.raw_text.contains("typedef struct") || sp.raw_text.contains("#define") { 1.25 } else { 1.0 };
+                            let file_boost = if sfid == fid { 1.20 } else { 1.0 };
+                            let multi_boost = 1.0 + (cnt.saturating_sub(1) as f32) * 0.45;
+                            Some(((sfid, sidx), w * struct_boost * file_boost * multi_boost))
+                        })
+                        .collect();
+                    ranked_spans.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                    let parts: Vec<String> = ranked_spans
+                        .into_iter()
+                        .take(2)
+                        .filter_map(|((sfid, sidx), _)| {
+                            let fk = self.files.get(&sfid)?;
+                            let sp = fk.code_spans.get(sidx)?;
+                            let fname = Path::new(&fk.path).file_name().and_then(|s| s.to_str()).unwrap_or(&fk.path);
+                            Some(format!("[{fname} # {}]\n{}", sp.header_hint, sp.raw_text))
+                        })
+                        .collect();
+                    if parts.is_empty() { String::new() } else { format!(" | spec_spans=[\n{}\n]", parts.join("\n---\n")) }
+                } else {
+                    String::new()
+                };
+                let doc_dom_name = self.domain_name(best_file.domain_id).to_string();
+                let dom_label = if best_file.domain_id != canonical_domain_id(GENERAL_DOMAIN_NAME) {
+                    doc_dom_name
+                } else {
+                    q_domain_name.clone()
+                };
                 let mut out = format!(
-                    "best_file={} (score={:.3}, conf={:.2}, mode={}, stop={}){} | answer=\"{}\" | relations=[{}]{}{}{}",
+                    "best_file={} (score={:.3}, conf={:.2}, domain={}, mode={}, stop={}){} | answer=\"{}\" | relations=[{}]{}{}{}{}",
                     best_file.path,
                     chain.retrieval_score,
                     chain.confidence,
+                    dom_label,
                     chain.mode.as_str(),
                     chain.stop_reason.as_str(),
                     noise_note,
@@ -2516,7 +3786,8 @@ impl EuglenaBrain {
                     rel_notes.into_iter().take(6).collect::<Vec<_>>().join("; "),
                     attr_seg,
                     expert_seg,
-                    conflict_seg
+                    conflict_seg,
+                    span_seg
                 );
                 if let Some((trust_sim, raw_sim, corr, idx)) = best_prior {
                     if trust_sim > chain.retrieval_score {
@@ -2541,9 +3812,66 @@ impl EuglenaBrain {
             ("No files ingested yet.".to_string(), 0.0, 0.0)
         };
 
+        if (best_score < 0.35 || chain.target_file.is_none()) && self.wordnet.is_some() {
+            let n_docs = self.files.len().max(1) as f32;
+            let mut candidates: Vec<(f32, usize, String)> = Vec::new();
+            let mut seen_w = BTreeSet::new();
+            for raw_w in lex_words(question) {
+                let w = normalize_surface(&raw_w);
+                if w.len() < 3 || is_stopword(&w) || is_query_boilerplate(&w) || !seen_w.insert(w.clone()) {
+                    continue;
+                }
+                let cid = canonical_concept_id(&w, PartOfSpeech::Noun);
+                let idf_s = self
+                    .sleep_router
+                    .idf
+                    .get(&cid)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        let df = self.index.doc_freq(cid) as f32;
+                        (1.0 + ((n_docs - df + 0.5) / (df + 0.5)).max(0.01)).ln().clamp(0.25, 4.0)
+                    });
+                candidates.push((idf_s, w.len(), w));
+            }
+            candidates.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            let mut dict_notes = Vec::new();
+            for (_, _, w) in candidates {
+                if let Some(wn) = self.wordnet.as_ref().and_then(|s| s.lookup(&w)) {
+                    let head = if wn.hypernym.is_empty() {
+                        format!("{:?}", wn.pos)
+                    } else {
+                        format!("{:?} is_a {}", wn.pos, wn.hypernym)
+                    };
+                    let note = format!("{} ({head}): {}", wn.lemma, wn.gloss);
+                    if !dict_notes.contains(&note) {
+                        dict_notes.push(note);
+                    }
+                    if dict_notes.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+            if !dict_notes.is_empty() {
+                if chain.target_file.is_none() && best_score == 0.0 {
+                    reply = format!("outsideworld_dict=[{}]", dict_notes.join("; "));
+                    best_score = 0.65;
+                    best_conf = 0.75;
+                } else {
+                    reply.push_str(&format!(" | outsideworld_dict=[{}]", dict_notes.join("; ")));
+                }
+            }
+        }
+
         let prof = self.actors.entry(speaker_norm).or_insert_with(|| ActorProfile { actor_id: speaker_norm, ..Default::default() });
         prof.interactions_count += 1;
         prof.last_seen_ms = ts_ms;
+        *prof.domain_counts.entry(q_domain_ctx.active_domain).or_insert(0) += 1;
+        prof.primary_domain = prof.dominant_domain();
         let next_pad = AffectPAD { valence: prof.pad_sentiment[0], arousal: prof.pad_sentiment[1], dominance: prof.pad_sentiment[2] }.blend(impulse, 0.30);
         prof.pad_sentiment = [next_pad.valence, next_pad.arousal, next_pad.dominance];
         prof.total_mentions += total_terms;
@@ -2571,7 +3899,7 @@ impl EuglenaBrain {
         }
 
         let concept_ids: Vec<ConceptId> = q_blob.sparse.keys().copied().collect();
-        let rec = InteractionRecord { ts_ms, actor_id: speaker_norm, question: question.to_string(), answer: reply.clone(), concept_ids, query_blob: q_blob, score: best_score, confidence: best_conf };
+        let rec = InteractionRecord { ts_ms, actor_id: speaker_norm, domain_id: q_domain_ctx.active_domain, question: question.to_string(), answer: reply.clone(), concept_ids, query_blob: q_blob, score: best_score, confidence: best_conf };
         if let Some(log_path) = interactions_log {
             let _ = Self::append_interaction_tsv(log_path, &speaker_label, &rec);
             if self.interactions.len() > 2048 {
@@ -2657,21 +3985,115 @@ impl EuglenaBrain {
             insights += 2;
         }
 
-        let before_h: BTreeMap<ConceptId, Vec64> = self.manifold.concepts.iter().map(|(&id, c)| (id, c.h)).collect();
-        let (pruned, reinforced) = self.manifold.consolidate_sleep(ts, 3_600_000.0, 0.05);
-        let _settled = self.manifold.settle_psychic_vertices(2, 0.08);
-        let (_dream_h, _dream_pruned, _dream_ops, dream_imp) = self.manifold.dream_consolidate(2, ts);
-        self.regime = if self.intero.low_power() { RegimeCode::ThrottleGuard } else { RegimeCode::SleepOptimize };
-        self.record_manifold_delta_ring(&before_h, pruned, dream_imp);
-        self.enforce_retention_caps();
-        self.rebuild_sleep_router();
-        self.record_thought(thought_code::REFLECTION_CYCLE, 0.90, 0, 0, self.observer.last_surprise, self.affect.valence);
-        self.state_epoch += 1;
-        self.dirty_for_analysis = false;
-        insights + 1 + reinforced.min(1)
+        let report = self.run_self_reflection(32);
+        insights + report.insights
     }
 
-    fn record_manifold_delta_ring(&mut self, before_h: &BTreeMap<ConceptId, Vec64>, pruned_edges: usize, residual: f32) {
+    /// Deterministic bounded audit-and-reweight pass over `sleep_router`, `interactions`, `manifold`,
+    /// and `staging`, gating depth by `InteroceptiveState` and persisting metrics into binary rings.
+    pub fn run_self_reflection(&mut self, max_replay: usize) -> ReflectionReport {
+        let mut report = ReflectionReport {
+            epoch: self.state_epoch,
+            ..Default::default()
+        };
+        if self.intero.critical_power() {
+            self.record_thought(thought_code::POWER_THROTTLED, 0.90, 0, 0, self.intero.power_level, self.intero.fatigue);
+            self.dirty_for_analysis = false;
+            return report;
+        }
+
+        if self.sleep_router.epoch != self.state_epoch && !self.files.is_empty() {
+            self.rebuild_sleep_router();
+        }
+
+        let low_p = self.intero.low_power();
+        let replay_cap = if low_p { (max_replay / 2).max(1) } else { max_replay };
+        let dream_steps = if low_p { 1 } else { 2 };
+        let before_h: BTreeMap<ConceptId, Vec64> = self.manifold.concepts.iter().map(|(&id, c)| (id, c.h)).collect();
+
+        // 1. Audit recent interactions against current router/file overlap (`idf_cosine` critique)
+        let start = self.interactions.len().saturating_sub(replay_cap);
+        for idx in start..self.interactions.len() {
+            let (rec_score, rec_actor, rec_blob) = {
+                let rec = &self.interactions[idx];
+                (rec.score, rec.actor_id, rec.query_blob.clone())
+            };
+            report.replayed_queries += 1;
+            let routed = self.sleep_router.route_soft(&rec_blob.sparse, 3);
+            if let Some(&(top_fid, _)) = routed.first() {
+                if let Some(fk) = self.files.get(&top_fid) {
+                    let sim = self.idf_cosine(&rec_blob, &fk.blob);
+                    if rec_score > 0.15 && sim < rec_score * 0.80 {
+                        report.ranking_mismatches += 1;
+                        self.record_thought(thought_code::SEMANTIC_DIVERGENCE, 0.65, top_fid, rec_actor, sim, rec_score);
+                        report.insights += 1;
+                    }
+                }
+            } else if !self.files.is_empty() && rec_score > 0.15 && !rec_blob.sparse.is_empty() {
+                report.ranking_mismatches += 1;
+                self.record_thought(thought_code::SEMANTIC_DIVERGENCE, 0.60, 0, rec_actor, 0.0, rec_score);
+                report.insights += 1;
+            }
+        }
+
+        // 2. Surface inter-expert bridge conflicts & explicit contradictions without flattening
+        let mut seen_conflict_pairs: BTreeSet<(u64, u64)> = BTreeSet::new();
+        for bi in 0..self.sleep_router.bridges.len() {
+            let (src_file, dst_file, overlap, conflict_cnt) = {
+                let b = &self.sleep_router.bridges[bi];
+                (b.src_file, b.dst_file, b.jaccard_overlap, b.conflict_count)
+            };
+            if conflict_cnt > 0 && overlap >= 0.20 {
+                let pair = (src_file.min(dst_file), src_file.max(dst_file));
+                if seen_conflict_pairs.insert(pair) {
+                    report.conflict_pairs += 1;
+                    self.record_thought(thought_code::SEMANTIC_DIVERGENCE, 0.70, pair.0, pair.1, overlap, conflict_cnt as f32);
+                    report.insights += 1;
+                }
+            }
+        }
+        for ci in 0..self.sleep_router.conflicts.len() {
+            let (fa, fb) = {
+                let cf = &self.sleep_router.conflicts[ci];
+                (cf.file_a, cf.file_b)
+            };
+            let pair = (fa.min(fb), fa.max(fb));
+            if seen_conflict_pairs.insert(pair) {
+                report.conflict_pairs += 1;
+                self.record_thought(thought_code::SEMANTIC_DIVERGENCE, 0.70, pair.0, pair.1, 0.0, 1.0);
+                report.insights += 1;
+            }
+        }
+
+        // 3. Staging/epistemic lock hygiene, sleep consolidation, and sandboxed dream replay
+        let ts = now_ms();
+        let _ = self.promote_corroborated_staging();
+        let (pruned_decay, reinforced) = self.manifold.consolidate_sleep(ts, 3_600_000.0, 0.05);
+        let _settled = self.manifold.settle_psychic_vertices(dream_steps, 0.08);
+        let (_bridges, pruned_cf, _ops, imp) = self.manifold.dream_consolidate(dream_steps, ts);
+        report.pruned_dream_edges = pruned_decay + pruned_cf;
+        self.regime = if low_p { RegimeCode::ThrottleGuard } else { RegimeCode::SleepOptimize };
+        self.enforce_retention_caps();
+
+        // 4. Shared delta-ring accounting + audit_scalar_ring reflection counters
+        report.delta_l2 = self.record_manifold_delta_ring(&before_h, report.pruned_dream_edges, imp);
+        self.audit_scalar_ring.push([
+            report.ranking_mismatches as f32,
+            report.conflict_pairs as f32,
+            report.pruned_dream_edges as f32,
+            report.delta_l2,
+        ]);
+
+        self.state_epoch += 1;
+        self.dirty_for_analysis = false;
+        self.rebuild_sleep_router();
+        report.epoch = self.state_epoch;
+        report.insights += 1 + reinforced.min(1);
+        self.record_thought(thought_code::REFLECTION_CYCLE, 0.90, 0, 0, report.ranking_mismatches as f32, report.delta_l2);
+        report
+    }
+
+    fn record_manifold_delta_ring(&mut self, before_h: &BTreeMap<ConceptId, Vec64>, pruned_edges: usize, residual: f32) -> f32 {
         let mut avg_delta = Vec64::zero();
         for (&id, old_h) in before_h {
             if let Some(c) = self.manifold.concepts.get(&id) {
@@ -2679,9 +4101,11 @@ impl EuglenaBrain {
                 avg_delta.add_scaled(old_h, -1.0);
             }
         }
+        let l2 = avg_delta.l2_norm();
         avg_delta.normalize();
         self.vector_delta_ring.push(avg_delta.0);
         self.record_host_telemetry(0, pruned_edges, residual);
+        l2
     }
 
     pub fn enforce_retention_caps(&mut self) {
@@ -2821,11 +4245,22 @@ impl EuglenaBrain {
                 violations += 1;
             }
         }
-        // Veto soundness: no staged noisy concept (`noise >= 0.50`) or high-noise entry may be marked promoted,
-        // and no moral-vetoed action in history is marked allowed.
+        // Veto & epistemic/corrigibility soundness:
+        // - No high-noise or epistemic-locked concept may be marked promoted/Prior/Consolidated
+        // - No moral-vetoed action may be marked allowed
+        // - Corrigibility shutdown invariant holds
         let staged_veto_ok = self.staging.concepts.values().all(|sc| !(sc.promoted && sc.noise_score >= 0.50));
+        let epistemic_ok = self.adn.epistemic_locks.iter().all(|(surf, _max_prov)| {
+            let cid = canonical_concept_id(surf, PartOfSpeech::Noun);
+            self.manifold
+                .concepts
+                .get(&cid)
+                .map(|c| c.provenance != ProvenanceTag::Prior && c.provenance != ProvenanceTag::Consolidated)
+                .unwrap_or(true)
+        });
+        let shutdown_ok = self.morals.evaluate_two_channel(0.0, 0.0, 0.0, 0.5, 0.0, 1.0).allows_shutdown;
         let agency_veto_ok = self.agency.history.iter().all(|rec| rec.allowed || rec.error_l2 == 0.0);
-        let veto_sound = staged_veto_ok && agency_veto_ok;
+        let veto_sound = staged_veto_ok && epistemic_ok && shutdown_ok && agency_veto_ok;
         if !veto_sound {
             violations += 1;
         }
@@ -3010,6 +4445,7 @@ impl EuglenaBrain {
             c_payload.extend_from_slice(&c.lifecycle_axis.to_le_bytes());
             c_payload.extend_from_slice(&c.reciprocity.to_le_bytes());
             c_payload.extend_from_slice(&c.deontic_mask.to_le_bytes());
+            c_payload.extend_from_slice(&c.primary_domain.to_le_bytes());
             for &v in &c.vec.0 { c_payload.extend_from_slice(&v.to_le_bytes()); }
             for &v in &c.h.0 { c_payload.extend_from_slice(&v.to_le_bytes()); }
             let sb = self.codec.decode(id).unwrap_or("").as_bytes();
@@ -3019,7 +4455,7 @@ impl EuglenaBrain {
         }
         let mut concepts_bin = Vec::with_capacity(28 + c_payload.len());
         concepts_bin.extend_from_slice(b"EUCN");
-        concepts_bin.extend_from_slice(&1u32.to_le_bytes());
+        concepts_bin.extend_from_slice(&2u32.to_le_bytes());
         concepts_bin.extend_from_slice(&self.state_epoch.to_le_bytes());
         concepts_bin.extend_from_slice(&(self.manifold.concepts.len() as u32).to_le_bytes());
         concepts_bin.extend_from_slice(&(DIMS as u32).to_le_bytes());
@@ -3156,9 +4592,19 @@ impl EuglenaBrain {
         };
         let mut fc_payload = Vec::new();
         for fk in self.files.values() {
+            let (interp_tag, interp_a, interp_b) = fk.interpreter.to_wire();
+            let flags = if fk.schema_flags != 0 {
+                fk.schema_flags
+            } else {
+                FileKnowledge::compute_schema_flags(&fk.interpreter, &fk.clause_seqs, &fk.encoded_clauses, &fk.edges_weight, &fk.deltas)
+            };
             fc_payload.extend_from_slice(&fk.file_id.to_le_bytes());
             write_str(&mut fc_payload, &fk.path);
             write_str(&mut fc_payload, &fk.latest_sha256);
+            fc_payload.push(interp_tag);
+            write_str(&mut fc_payload, interp_a);
+            write_str(&mut fc_payload, interp_b);
+            fc_payload.extend_from_slice(&flags.to_le_bytes());
             fc_payload.extend_from_slice(&fk.surprise.to_le_bytes());
             fc_payload.extend_from_slice(&fk.efficiency.to_le_bytes());
             write_seqs(&mut fc_payload, &fk.clause_seqs);
@@ -3177,10 +4623,36 @@ impl EuglenaBrain {
                     fc_payload.extend_from_slice(&w.to_le_bytes());
                 }
             }
+            // v3 extension: precomputed sparse vector + weighted edges + verbatim code/struct spans
+            fc_payload.extend_from_slice(&(fk.blob.sparse.len() as u32).to_le_bytes());
+            for (&cid, &w) in &fk.blob.sparse {
+                fc_payload.extend_from_slice(&cid.to_le_bytes());
+                fc_payload.extend_from_slice(&w.to_le_bytes());
+            }
+            fc_payload.extend_from_slice(&(fk.edges_weight.len() as u32).to_le_bytes());
+            for (&(s, r, d), &w) in &fk.edges_weight {
+                fc_payload.extend_from_slice(&s.to_le_bytes());
+                fc_payload.extend_from_slice(&r.to_le_bytes());
+                fc_payload.extend_from_slice(&d.to_le_bytes());
+                fc_payload.extend_from_slice(&w.to_le_bytes());
+            }
+            fc_payload.extend_from_slice(&(fk.code_spans.len() as u32).to_le_bytes());
+            for sp in &fk.code_spans {
+                fc_payload.push(sp.kind);
+                write_str(&mut fc_payload, &sp.header_hint);
+                write_str(&mut fc_payload, &sp.raw_text);
+                fc_payload.extend_from_slice(&(sp.ident_ids.len() as u32).to_le_bytes());
+                for &cid in &sp.ident_ids {
+                    fc_payload.extend_from_slice(&cid.to_le_bytes());
+                }
+            }
+            // v4 extension: document activity domain identity + confidence
+            fc_payload.extend_from_slice(&fk.domain_id.to_le_bytes());
+            fc_payload.extend_from_slice(&fk.domain_confidence.to_le_bytes());
         }
         let mut files_clauses_bin = Vec::with_capacity(28 + fc_payload.len());
         files_clauses_bin.extend_from_slice(b"EUFC");
-        files_clauses_bin.extend_from_slice(&1u32.to_le_bytes());
+        files_clauses_bin.extend_from_slice(&4u32.to_le_bytes());
         files_clauses_bin.extend_from_slice(&(self.files.len() as u32).to_le_bytes());
         files_clauses_bin.extend_from_slice(&self.state_epoch.to_le_bytes());
         files_clauses_bin.extend_from_slice(&binary_checksum64(&fc_payload).to_le_bytes());
@@ -3234,10 +4706,16 @@ impl EuglenaBrain {
                 st_payload.extend_from_slice(&cid.to_le_bytes());
                 st_payload.extend_from_slice(&w.to_le_bytes());
             }
+            st_payload.extend_from_slice(&ap.primary_domain.to_le_bytes());
+            st_payload.extend_from_slice(&(ap.domain_counts.len() as u32).to_le_bytes());
+            for (&did, &cnt) in &ap.domain_counts {
+                st_payload.extend_from_slice(&did.to_le_bytes());
+                st_payload.extend_from_slice(&(cnt as u32).to_le_bytes());
+            }
         }
         let mut staging_bin = Vec::with_capacity(24 + st_payload.len());
         staging_bin.extend_from_slice(b"EUST");
-        staging_bin.extend_from_slice(&1u32.to_le_bytes());
+        staging_bin.extend_from_slice(&2u32.to_le_bytes());
         staging_bin.extend_from_slice(&self.state_epoch.to_le_bytes());
         staging_bin.extend_from_slice(&binary_checksum64(&st_payload).to_le_bytes());
         staging_bin.extend_from_slice(&st_payload);
@@ -3304,12 +4782,13 @@ impl EuglenaBrain {
         let cb = fs::read(sdir.join("concepts.f32.bin")).map_err(|e| format!("concepts.f32.bin: {e}"))?;
         if cb.len() < 32 || &cb[0..4] != b"EUCN" { return Err("bad concepts header".into()); }
         let mut off = 4usize;
-        let _ver = read_u32(&cb, &mut off)?;
+        let ver_c = read_u32(&cb, &mut off)?;
         let _gen = read_u64(&cb, &mut off)?;
         let count = read_u32(&cb, &mut off)? as usize;
         let dims = read_u32(&cb, &mut off)? as usize;
         let csum = read_u64(&cb, &mut off)?;
-        if dims != DIMS || binary_checksum64(&cb[off..]) != csum { return Err("concepts checksum mismatch".into()); }
+        if !matches!(ver_c, 1 | 2) || dims != DIMS || binary_checksum64(&cb[off..]) != csum { return Err("concepts checksum mismatch".into()); }
+        let gen_dom = canonical_domain_id(GENERAL_DOMAIN_NAME);
         for _ in 0..count {
             let id = read_u64(&cb, &mut off)?;
             let mut pos_arr = [0.0f32; 11];
@@ -3324,12 +4803,14 @@ impl EuglenaBrain {
             let life = read_f32(&cb, &mut off)?;
             let recip = read_f32(&cb, &mut off)?;
             let deont = read_f32(&cb, &mut off)?;
+            let dom_id = if ver_c >= 2 { read_u64(&cb, &mut off)? } else { gen_dom };
             let mut vec_arr = [0.0f32; DIMS];
             for slot in &mut vec_arr { *slot = read_f32(&cb, &mut off)?; }
             let mut h_arr = [0.0f32; DIMS];
             for slot in &mut h_arr { *slot = read_f32(&cb, &mut off)?; }
             let surf = read_str(&cb, &mut off)?;
             let pos_e = PartOfSpeech::from_index(PosSimplex(pos_arr).argmax());
+            let locked = !surf.is_empty() && self.adn.epistemic_locks.contains_key(&normalize_surface(&surf));
             if !surf.is_empty() {
                 self.codec.intern_concept(&surf, pos_e);
                 self.codec.id_to_surface.insert(id, surf);
@@ -3346,10 +4827,13 @@ impl EuglenaBrain {
                 nc
             });
             if !existed_as_prior {
-                entry.provenance = prov;
-                entry.grounding = grounding;
+                entry.provenance = if locked { ProvenanceTag::Counterfactual } else { prov };
+                entry.grounding = if locked { grounding.min(GROUND_INFERRED) } else { grounding };
                 entry.confidence = confidence;
                 entry.pos = PosSimplex(pos_arr);
+                if dom_id != 0 && entry.primary_domain == gen_dom {
+                    entry.primary_domain = dom_id;
+                }
                 entry.vec = Vec64(vec_arr);
                 entry.h = Vec64(h_arr);
                 entry.valence_prior = vp;
@@ -3359,6 +4843,8 @@ impl EuglenaBrain {
                 entry.frequency = entry.frequency.max(freq);
                 entry.last_ts_ms = entry.last_ts_ms.max(last_ts);
             }
+            let eff_dom = if entry.primary_domain != 0 { entry.primary_domain } else { gen_dom };
+            self.concept_domains.entry(id).or_default().insert(eff_dom);
             loaded += 1;
         }
 
@@ -3469,15 +4955,15 @@ impl EuglenaBrain {
             }
         }
 
-        // 5. files_clauses.bin
+        // 5. files_clauses.bin (v4 domain-aware + v3 fast code_spans/sparse path with v1/v2 fallback)
         if let Ok(fb) = fs::read(sdir.join("files_clauses.bin")) {
             if fb.len() >= 28 && &fb[0..4] == b"EUFC" {
                 let mut o = 4usize;
-                let _v = read_u32(&fb, &mut o)?;
+                let ver = read_u32(&fb, &mut o)?;
                 let f_cnt = read_u32(&fb, &mut o)? as usize;
                 let _g = read_u64(&fb, &mut o)?;
                 let cs = read_u64(&fb, &mut o)?;
-                if binary_checksum64(&fb[o..]) == cs {
+                if matches!(ver, 1 | 2 | 3 | 4) && binary_checksum64(&fb[o..]) == cs {
                     let read_seqs = |d: &[u8], off: &mut usize| -> Result<Vec<Vec<ConceptId>>, String> {
                         let n = read_u32(d, off)? as usize;
                         let mut out = Vec::with_capacity(n);
@@ -3499,6 +4985,16 @@ impl EuglenaBrain {
                         let fid = read_u64(&fb, &mut o)?;
                         let path = read_str(&fb, &mut o)?;
                         let sha = read_str(&fb, &mut o)?;
+                        let (interpreter, stored_flags) = if ver >= 2 {
+                            let tag = *fb.get(o).ok_or("eof interp tag")?;
+                            o += 1;
+                            let pa = read_str(&fb, &mut o)?;
+                            let pb = read_str(&fb, &mut o)?;
+                            let flags = read_u32(&fb, &mut o)?;
+                            (FileInterpreter::from_wire(tag, &pa, &pb), Some(flags))
+                        } else {
+                            (FileInterpreter::KnownRagText { format: "md".into() }, None)
+                        };
                         let surp = read_f32(&fb, &mut o)?;
                         let eff = read_f32(&fb, &mut o)?;
                         let clause_seqs = read_seqs(&fb, &mut o)?;
@@ -3517,14 +5013,61 @@ impl EuglenaBrain {
                             for _ in 0..vd_cnt { vd.insert(read_u64(&fb, &mut o)?, read_f32(&fb, &mut o)?); }
                             deltas.push(FileDelta { revision: rev, ts_ms: dts, sha256: dsha, added_clauses: added_c, removed_clauses: removed_c, added_edges: added_e, removed_edges: removed_e, vector_delta: vd });
                         }
-                        let enc_all: Vec<EncodedClause> = clause_seqs.iter().map(|seq| self.hydrate_clause_from_ids(seq)).collect();
-                        let blob = self.vectorize_clauses(&enc_all);
-                        let edges_w = Self::collect_edge_map(&enc_all);
+                        let (enc_all, blob, edges_w, code_spans) = if ver >= 3 {
+                            let sp_cnt = read_u32(&fb, &mut o)? as usize;
+                            let mut sp_map = BTreeMap::new();
+                            for _ in 0..sp_cnt {
+                                sp_map.insert(read_u64(&fb, &mut o)?, read_f32(&fb, &mut o)?);
+                            }
+                            let blob = HybridStateVector::from_weighted_concepts(sp_map, &self.manifold.concepts);
+                            let ew_cnt = read_u32(&fb, &mut o)? as usize;
+                            let mut edges_w = BTreeMap::new();
+                            for _ in 0..ew_cnt {
+                                edges_w.insert((read_u64(&fb, &mut o)?, read_u64(&fb, &mut o)?, read_u64(&fb, &mut o)?), read_f32(&fb, &mut o)?);
+                            }
+                            let cs_cnt = read_u32(&fb, &mut o)? as usize;
+                            let mut spans = Vec::with_capacity(cs_cnt);
+                            for _ in 0..cs_cnt {
+                                let kind = *fb.get(o).ok_or("eof span kind")?;
+                                o += 1;
+                                let header_hint = read_str(&fb, &mut o)?;
+                                let raw_text = read_str(&fb, &mut o)?;
+                                let id_cnt = read_u32(&fb, &mut o)? as usize;
+                                let mut ident_ids = Vec::with_capacity(id_cnt);
+                                for _ in 0..id_cnt {
+                                    ident_ids.push(read_u64(&fb, &mut o)?);
+                                }
+                                spans.push(CodeSpan { kind, header_hint, raw_text, ident_ids });
+                            }
+                            (Vec::new(), blob, edges_w, spans)
+                        } else {
+                            let enc_all: Vec<EncodedClause> = clause_seqs.iter().map(|seq| self.hydrate_clause_from_ids(seq)).collect();
+                            let blob = self.vectorize_clauses(&enc_all);
+                            let edges_w = Self::collect_edge_map(&enc_all);
+                            (enc_all, blob, edges_w, Vec::new())
+                        };
+                        let (domain_id, domain_confidence) = if ver >= 4 {
+                            (read_u64(&fb, &mut o)?, read_f32(&fb, &mut o)?)
+                        } else {
+                            let inferred = self.infer_domain_context("", Some(&path), None, !code_spans.is_empty());
+                            (inferred.active_domain, inferred.confidence)
+                        };
+                        let resolved_dom = if domain_id == canonical_domain_id(GENERAL_DOMAIN_NAME) {
+                            let inferred = self.infer_domain_context("", Some(&path), None, !code_spans.is_empty());
+                            inferred.active_domain
+                        } else {
+                            domain_id
+                        };
+                        if let Some(dom_prof) = self.domains.get_mut(&resolved_dom) {
+                            dom_prof.doc_count = dom_prof.doc_count.saturating_add(1);
+                        }
+                        let schema_flags = stored_flags.unwrap_or_else(|| FileKnowledge::compute_schema_flags(&interpreter, &clause_seqs, &enc_all, &edges_w, &deltas));
                         self.index.index_entity(fid, &blob.sparse);
+                        self.index_file_code_spans(fid, &code_spans);
                         self.codec.id_to_surface.entry(fid).or_insert_with(|| path.clone());
                         self.path_to_file_id.insert(path.clone(), fid);
                         self.files.insert(fid, FileKnowledge {
-                            file_id: fid, path, interpreter: FileInterpreter::KnownRagText { format: "md".into() }, latest_sha256: sha, clause_seqs, encoded_clauses: enc_all, blob, edges_weight: edges_w, deltas, surprise: surp, efficiency: eff,
+                            file_id: fid, path, interpreter, schema_flags, domain_id: resolved_dom, domain_confidence, latest_sha256: sha, clause_seqs, encoded_clauses: enc_all, code_spans, blob, edges_weight: edges_w, deltas, surprise: surp, efficiency: eff,
                         });
                     }
                 }
@@ -3535,10 +5078,10 @@ impl EuglenaBrain {
         if let Ok(sb) = fs::read(sdir.join("staging.bin")) {
             if sb.len() >= 24 && &sb[0..4] == b"EUST" {
                 let mut o = 4usize;
-                let _v = read_u32(&sb, &mut o)?;
+                let ver_st = read_u32(&sb, &mut o)?;
                 let _g = read_u64(&sb, &mut o)?;
                 let cs = read_u64(&sb, &mut o)?;
-                if binary_checksum64(&sb[o..]) == cs {
+                if matches!(ver_st, 1 | 2) && binary_checksum64(&sb[o..]) == cs {
                     let sc_cnt = read_u32(&sb, &mut o)? as usize;
                     for _ in 0..sc_cnt {
                         let cid = read_u64(&sb, &mut o)?;
@@ -3594,7 +5137,16 @@ impl EuglenaBrain {
                         let tw_cnt = read_u32(&sb, &mut o)? as usize;
                         let mut tw = BTreeMap::new();
                         for _ in 0..tw_cnt { tw.insert(read_u64(&sb, &mut o)?, read_f32(&sb, &mut o)?); }
-                        self.actors.insert(aid, ActorProfile { actor_id: aid, interactions_count: ic, last_seen_ms: lts, topic_weights: tw, pad_sentiment: pad, quarantined: q, total_mentions: tm, noise_mentions: nm });
+                        let (primary_domain, domain_counts) = if ver_st >= 2 {
+                            let pd = read_u64(&sb, &mut o)?;
+                            let dc_cnt = read_u32(&sb, &mut o)? as usize;
+                            let mut dc = BTreeMap::new();
+                            for _ in 0..dc_cnt { dc.insert(read_u64(&sb, &mut o)?, read_u32(&sb, &mut o)? as usize); }
+                            (pd, dc)
+                        } else {
+                            (canonical_domain_id(GENERAL_DOMAIN_NAME), BTreeMap::new())
+                        };
+                        self.actors.insert(aid, ActorProfile { actor_id: aid, interactions_count: ic, last_seen_ms: lts, primary_domain, domain_counts, topic_weights: tw, pad_sentiment: pad, quarantined: q, total_mentions: tm, noise_mentions: nm });
                     }
                 }
             }

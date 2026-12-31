@@ -1,0 +1,80 @@
+# Grounded Physical, Cosmological & Biological World Knowledge (tab-separated)
+# CONCEPT	<surface>	<POS>	<domain_tags>
+# REL	<subject>	<relation>	<object>
+# ATTR	<concept>	<key>	<comma_separated_values>
+
+# Fundamental Physics & Cosmology
+CONCEPT	universe	Noun	cosmology,reality,totality
+CONCEPT	matter	Noun	physics,substance
+CONCEPT	energy	Noun	physics,conservation,capacity
+CONCEPT	entropy	Noun	physics,thermodynamics,disorder
+CONCEPT	temperature	Noun	physics,thermodynamics,scalar
+CONCEPT	radiation	Noun	physics,energy,wave
+CONCEPT	photon	Noun	physics,quantum,light
+CONCEPT	electron	Noun	physics,quantum,charge
+CONCEPT	atom	Noun	physics,matter,structure
+CONCEPT	molecule	Noun	chemistry,matter,bond
+CONCEPT	mass	Noun	physics,inertia,matter
+CONCEPT	force	Noun	physics,mechanics,interaction
+CONCEPT	momentum	Noun	physics,mechanics,motion
+CONCEPT	friction	Noun	physics,mechanics,dissipation
+CONCEPT	time	Noun	physics,causality,axis
+CONCEPT	space	Noun	physics,geometry,extent
+CONCEPT	star	Noun	astronomy,fusion,light
+CONCEPT	galaxy	Noun	astronomy,gravitation,system
+CONCEPT	planet	Noun	astronomy,orbit,world
+CONCEPT	earth	Noun	astronomy,biosphere,planet
+CONCEPT	orbit	Noun	astronomy,mechanics,trajectory
+CONCEPT	gravity	Noun	physics,force,attraction
+
+# Chemistry & Biological Substrates
+CONCEPT	oxygen	Noun	chemistry,element,respiration
+CONCEPT	carbon	Noun	chemistry,element,organic
+CONCEPT	hydrogen	Noun	chemistry,element,fusion
+CONCEPT	nitrogen	Noun	chemistry,element,atmosphere
+CONCEPT	atmosphere	Noun	earth,gas,protection
+CONCEPT	climate	Noun	earth,system,temperature
+CONCEPT	ecosystem	Noun	biology,ecology,network
+CONCEPT	cell	Noun	biology,unit,life
+CONCEPT	dna	Noun	biology,genetics,information
+CONCEPT	metabolism	Noun	biology,energy,homeostasis
+CONCEPT	photosynthesis	Noun	biology,plant,energy
+CONCEPT	respiration	Noun	biology,oxygen,energy
+CONCEPT	homeostasis	Noun	biology,regulation,stability
+CONCEPT	adaptation	Noun	biology,evolution,survival
+CONCEPT	evolution	Noun	biology,time,selection
+CONCEPT	brain	Noun	biology,nervous_system,cognition
+CONCEPT	neuron	Noun	biology,signal,network
+
+# Physical & Biological Causal Laws
+REL	universe	contains	galaxy
+REL	galaxy	contains	star
+REL	gravity	shapes	orbit
+REL	planet	follows	orbit
+REL	star	emits	light
+REL	star	emits	radiation
+REL	hydrogen	produces	energy
+REL	atom	forms	molecule
+REL	friction	causes	heat
+REL	entropy	increases in	universe
+REL	life	resists	entropy
+REL	metabolism	maintains	homeostasis
+REL	photosynthesis	produces	oxygen
+REL	photosynthesis	requires	light
+REL	respiration	requires	oxygen
+REL	respiration	produces	energy
+REL	cell	contains	dna
+REL	dna	encodes	adaptation
+REL	organism	requires	water
+REL	organism	requires	energy
+REL	brain	contains	neuron
+REL	ecosystem	sustains	life
+
+# Domain Attributes
+ATTR	energy	conservation	conserved,transformable
+ATTR	entropy	direction	irreversible_increase,thermodynamic_arrow
+ATTR	gravity	scope	universal,attractive
+ATTR	water	biological_role	solvent,essential
+ATTR	oxygen	biological_role	respiration,oxidation
+ATTR	dna	function	heredity,instruction,repair
+ATTR	homeostasis	mechanism	feedback,regulation,equilibrium

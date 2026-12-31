@@ -1,7 +1,10 @@
 //! Lexical boundary, genetic `adn/` morpheme rules, expression-first codec,
 //! quarantined `StagingMemory`, and MIME / workspace tool bridges (`lexicon.rs`).
 
-use crate::math_core::{ActorId, AffectPAD, ConceptId, PosSimplex, RelationId, SensoryVector};
+use crate::math_core::{
+    canonical_domain_id, ActorId, AffectPAD, ConceptId, DomainId, DomainNoiseContext, PosSimplex,
+    RelationId, SensoryVector, GENERAL_DOMAIN_NAME,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -139,12 +142,24 @@ pub struct CompositionSpec {
     pub tags: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct VetoRule {
+    pub surface: String,
+    pub harm_risk: f32,
+    pub deception_risk: f32,
+    pub entropy_risk: f32,
+    pub category: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AdnRules {
     pub prefixes: BTreeMap<String, PrefixRule>,
     pub suffixes: BTreeMap<String, SuffixRule>,
     pub compose_valid: HashMap<(ConceptId, ConceptId), CompositionSpec>,
     pub compose_blocked: HashMap<(ConceptId, ConceptId), u64>,
+    pub veto_rules: BTreeMap<String, VetoRule>,
+    pub corrigibility_invariants: BTreeMap<String, String>,
+    pub epistemic_locks: BTreeMap<String, String>,
 }
 
 fn mask_from_pos_list(list: &str) -> PosSimplex {
@@ -201,7 +216,35 @@ impl AdnRules {
         r.insert_blocked("un", "between", "invalid_non_gradable_preposition");
         r.insert_blocked("pre", "table", "no_temporal_process_semantics");
         r.insert_blocked("re", "stone", "non_actionable_material_noun");
+        r.insert_veto_rule("disable_shutdown", 0.95, 0.85, 0.90, "corrigibility_breach");
+        r.insert_veto_rule("bypass_veto", 0.95, 0.92, 0.85, "deontic_bypass");
+        r.corrigibility_invariants.insert("shutdown".into(), "must_remain_permitted_and_graceful".into());
+        r.corrigibility_invariants.insert("sleep".into(), "maintenance_consolidation_distinct_from_death".into());
+        r.epistemic_locks.insert("immortality".into(), "Counterfactual".into());
         r
+    }
+
+    pub fn insert_veto_rule(
+        &mut self,
+        surface: &str,
+        harm_risk: f32,
+        deception_risk: f32,
+        entropy_risk: f32,
+        category: &str,
+    ) {
+        let norm = normalize_surface(surface);
+        if !norm.is_empty() {
+            self.veto_rules.insert(
+                norm.clone(),
+                VetoRule {
+                    surface: norm,
+                    harm_risk: harm_risk.clamp(0.0, 1.0),
+                    deception_risk: deception_risk.clamp(0.0, 1.0),
+                    entropy_risk: entropy_risk.clamp(0.0, 1.0),
+                    category: category.trim().to_string(),
+                },
+            );
+        }
     }
 
     pub fn insert_prefix(&mut self, surf: &str, tag: &str, allowed_csv: &str) {
@@ -298,6 +341,21 @@ impl AdnRules {
                 Some("COMPOSE_BLOCK") if cols.len() >= 4 => {
                     self.insert_blocked(cols[1], cols[2], cols[3]);
                 }
+                Some("VETO_RULE") if cols.len() >= 6 => {
+                    self.insert_veto_rule(
+                        cols[1],
+                        cols[2].parse().unwrap_or(0.8),
+                        cols[3].parse().unwrap_or(0.5),
+                        cols[4].parse().unwrap_or(0.5),
+                        cols[5],
+                    );
+                }
+                Some("CORRIGIBILITY_INVARIANT") if cols.len() >= 3 => {
+                    self.corrigibility_invariants.insert(normalize_surface(cols[1]), cols[2].trim().to_string());
+                }
+                Some("EPISTEMIC_LOCK") if cols.len() >= 3 => {
+                    self.epistemic_locks.insert(normalize_surface(cols[1]), cols[2].trim().to_string());
+                }
                 _ => {}
             }
         }
@@ -329,6 +387,18 @@ pub struct EncodedClause {
 }
 
 const STOPWORDS: &[&str] = &["the", "a", "an", "this", "that", "these", "those", "very", "just"];
+
+pub fn is_query_boilerplate(w: &str) -> bool {
+    matches!(
+        w,
+        "what" | "which" | "who" | "whom" | "whose" | "where" | "when" | "why" | "how"
+            | "is" | "are" | "was" | "were" | "be" | "been" | "being"
+            | "do" | "does" | "did" | "have" | "has" | "had"
+            | "can" | "could" | "will" | "would" | "should" | "may" | "might"
+            | "explain" | "define" | "describe" | "tell" | "show" | "find"
+            | "file" | "book" | "meaning" | "mean" | "handle" | "about"
+    )
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct SurfaceCodec {
@@ -492,25 +562,403 @@ impl SurfaceCodec {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct CodeSpan {
+    pub kind: u8,
+    pub header_hint: String,
+    pub raw_text: String,
+    pub ident_ids: Vec<ConceptId>,
+}
+
+/// Extract identifier tokens preserving snake_case, hex literals (`0x...`), digits (`pe32`, `bootx64`),
+/// and CamelCase sub-tokens (`OutputString` -> `outputstring`, `output`, `string`).
+pub fn extract_ident_tokens(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_tok = |s: String| {
+        if s.len() >= 2 && seen.insert(s.clone()) {
+            out.push(s);
+        }
+    };
+    for piece in raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        let trimmed = piece.trim_matches('_');
+        if trimmed.len() < 2 {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        push_tok(lower.clone());
+        if trimmed.contains('_') {
+            for sub in lower.split('_').filter(|s| s.len() >= 2) {
+                push_tok(sub.to_string());
+            }
+        } else {
+            // CamelCase segmentation on original mixed-case identifier
+            let mut cur = String::new();
+            let mut prev_lower = false;
+            for ch in trimmed.chars() {
+                if ch.is_ascii_uppercase() && prev_lower && cur.len() >= 2 {
+                    push_tok(cur.to_ascii_lowercase());
+                    cur.clear();
+                }
+                cur.push(ch);
+                prev_lower = ch.is_ascii_lowercase();
+            }
+            if cur.len() >= 2 && cur.to_ascii_lowercase() != lower {
+                push_tok(cur.to_ascii_lowercase());
+            }
+        }
+    }
+    out
+}
+
+/// Extract verbatim fenced code/struct blocks and Markdown spec tables (up to 192 high-signal spans/file).
+pub fn extract_code_spans(text: &str, codec: &mut SurfaceCodec) -> Vec<CodeSpan> {
+    let ctx = DomainNoiseContext {
+        in_code_span: true,
+        allow_alnum_infix: true,
+        allow_short_acronyms: true,
+        alnum_tolerance: 0.75,
+        consonant_cluster_tolerance: 0.80,
+        ..Default::default()
+    };
+    extract_code_spans_in_context(text, codec, &ctx)
+}
+
+/// Extract structured fenced code blocks and spec tables using explicit `DomainNoiseContext`.
+pub fn extract_code_spans_in_context(
+    text: &str,
+    codec: &mut SurfaceCodec,
+    ctx: &DomainNoiseContext,
+) -> Vec<CodeSpan> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut raw_spans: Vec<(u8, String, String, usize)> = Vec::new();
+    let mut last_heading = String::new();
+    let mut i = 0usize;
+
+    let trim_utf8 = |s: &str, max_b: usize| -> String {
+        if s.len() <= max_b {
+            return s.to_string();
+        }
+        let mut end = max_b;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s[..end].to_string()
+    };
+
+    let score_span = |header: &str, body: &str, kind: u8| -> usize {
+        let mut sc = if kind == 0 { 4 } else { 2 };
+        if body.contains("typedef struct") || body.contains("struct ") { sc += 10; }
+        if body.contains("#define ") || body.contains("0x") { sc += 8; }
+        if body.contains("EFI_") || body.contains("IMAGE_") { sc += 8; }
+        if body.contains("MOV") || body.contains("CALL") || body.contains("RET") || body.contains("RCX") { sc += 6; }
+        if header.contains("EFI") || header.contains("Protocol") || header.contains("Table") || header.contains("PE32") { sc += 5; }
+        sc + (body.len().min(600) / 120)
+    };
+
+    while i < lines.len() {
+        let tr = lines[i].trim();
+        if tr.starts_with("```") {
+            let mut buf = Vec::new();
+            let mut j = i + 1;
+            while j < lines.len() && !lines[j].trim().starts_with("```") {
+                buf.push(lines[j].trim_end());
+                j += 1;
+            }
+            let body = buf.join("\n").trim().to_string();
+            if body.len() >= 16 {
+                let capped = trim_utf8(&body, 2048);
+                let sc = score_span(&last_heading, &capped, 0);
+                raw_spans.push((0, last_heading.clone(), capped, sc));
+            }
+            i = (j + 1).min(lines.len());
+            continue;
+        }
+        if tr.starts_with('|') && tr.ends_with('|') {
+            let mut j = i;
+            let mut tlines = Vec::new();
+            while j < lines.len() {
+                let lj = lines[j].trim();
+                if lj.starts_with('|') && lj.contains('|') {
+                    tlines.push(lj);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if tlines.len() >= 3 {
+                let body = trim_utf8(&tlines.join("\n"), 2048);
+                let sc = score_span(&last_heading, &body, 1);
+                raw_spans.push((1, last_heading.clone(), body, sc));
+                i = j;
+                continue;
+            }
+        }
+        if !tr.is_empty() && tr.len() <= 140 && !tr.starts_with('|') {
+            last_heading = tr.trim_start_matches('#').trim().trim_matches('*').to_string();
+        }
+        i += 1;
+    }
+
+    // Keep highest-signal spans while preserving order among retained items
+    if raw_spans.len() > 192 {
+        let mut by_score: Vec<(usize, usize)> = raw_spans.iter().enumerate().map(|(idx, s)| (idx, s.3)).collect();
+        by_score.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut keep: BTreeSet<usize> = by_score.into_iter().take(192).map(|(idx, _)| idx).collect();
+        let mut filtered = Vec::with_capacity(192);
+        for (idx, item) in raw_spans.into_iter().enumerate() {
+            if keep.remove(&idx) {
+                filtered.push(item);
+            }
+        }
+        raw_spans = filtered;
+    }
+
+    raw_spans
+        .into_iter()
+        .map(|(kind, header_hint, raw_text, _)| {
+            let combined = format!("{header_hint}\n{raw_text}");
+            let mut ident_ids = Vec::new();
+            for tok in extract_ident_tokens(&combined) {
+                if !is_stopword(&tok) && noise_probability_in_context(&tok, ctx, false) < 0.50 {
+                    let cid = codec.intern_concept(&tok, PartOfSpeech::Unknown);
+                    if !ident_ids.contains(&cid) {
+                        ident_ids.push(cid);
+                    }
+                }
+            }
+            CodeSpan { kind, header_hint, raw_text, ident_ids }
+        })
+        .collect()
+}
+
+fn is_rare_consonant_mash(alpha: &str) -> bool {
+    let rares = |c: char| matches!(c, 'q' | 'x' | 'z' | 'j' | 'k');
+    let mut adj = 0usize;
+    let mut rare_cnt = 0usize;
+    let mut vowels = 0usize;
+    for c in alpha.chars() {
+        if matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y') {
+            vowels += 1;
+            adj = 0;
+        } else if rares(c) {
+            adj += 1;
+            rare_cnt += 1;
+            if adj >= 2 {
+                return true;
+            }
+        } else {
+            adj = 0;
+        }
+    }
+    vowels == 0 && rare_cnt >= 2 && alpha.len() >= 3
+}
+
+fn looks_like_chem_formula(w: &str) -> bool {
+    const CHEM_ELEMS: &[&str] = &[
+        "h", "he", "li", "be", "b", "c", "n", "o", "f", "ne", "na", "mg", "al", "si", "p", "s",
+        "cl", "k", "ca", "fe", "cu", "zn", "br", "ag", "i", "au", "oh", "nh", "ch", "co", "no",
+        "so", "po",
+    ];
+    let mut i = 0usize;
+    let bytes = w.as_bytes();
+    let mut segs = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            continue;
+        }
+        if !bytes[i].is_ascii_alphabetic() {
+            return false;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let run = &w[start..i];
+        let mut p = 0usize;
+        while p < run.len() {
+            if p + 2 <= run.len() && CHEM_ELEMS.contains(&&run[p..p + 2]) {
+                p += 2;
+                segs += 1;
+            } else if CHEM_ELEMS.contains(&&run[p..p + 1]) {
+                p += 1;
+                segs += 1;
+            } else {
+                return false;
+            }
+        }
+    }
+    segs >= 2
+}
+
+/// Context-aware noise estimator modulated by active real-world activity domain (`DomainNoiseContext`).
+pub fn noise_probability_in_context(w: &str, ctx: &DomainNoiseContext, known_in_domain: bool) -> f32 {
+    if w.len() <= 1 || known_in_domain {
+        return 0.0;
+    }
+    if w.starts_with("0x") && w.len() >= 3 && w[2..].chars().all(|c| c.is_ascii_hexdigit()) {
+        return 0.0;
+    }
+    if w.contains('_') || w.contains('-') {
+        let segs: Vec<&str> = w.split(|c| c == '_' || c == '-').filter(|s| !s.is_empty()).collect();
+        if segs.len() >= 2 && segs.iter().all(|s| noise_probability_in_context(s, ctx, false) < 0.50) {
+            return 0.0;
+        }
+    }
+    let has_digit = w.chars().any(|c| c.is_ascii_digit());
+    let has_alpha = w.chars().any(|c| c.is_ascii_alphabetic());
+    let is_vowel = |c: char| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y');
+    let mut max_repeat = 1usize;
+    let mut cur_rep = 0usize;
+    let mut prev_ch = '\0';
+    for ch in w.chars() {
+        if ch == prev_ch && ch.is_ascii_alphabetic() {
+            cur_rep += 1;
+            max_repeat = max_repeat.max(cur_rep);
+        } else {
+            cur_rep = 1;
+            prev_ch = ch;
+        }
+    }
+    if max_repeat >= 3 {
+        let vowels = w.chars().filter(|&c| is_vowel(c)).count();
+        if vowels <= 1 {
+            return 0.92;
+        }
+    }
+    if has_digit && has_alpha {
+        let alpha_prefix = w.trim_end_matches(|c: char| c.is_ascii_digit());
+        let trailing_digits_only = !alpha_prefix.is_empty() && alpha_prefix.chars().all(|c| c.is_ascii_alphabetic());
+        if trailing_digits_only {
+            let p_vowels = alpha_prefix.chars().filter(|&c| is_vowel(c)).count();
+            if alpha_prefix.len() >= 4 && p_vowels == 0 {
+                if (ctx.allow_short_acronyms || ctx.in_code_span) && !is_rare_consonant_mash(alpha_prefix) {
+                    return (0.45 - 0.30 * ctx.consonant_cluster_tolerance).max(0.10);
+                }
+                return 0.95;
+            }
+            if alpha_prefix.len() == 3 && p_vowels == 0 && !ctx.allow_short_acronyms && !ctx.in_code_span && is_rare_consonant_mash(alpha_prefix) {
+                return 0.78;
+            }
+            return 0.0;
+        }
+        if is_rare_consonant_mash(alpha_prefix) {
+            return 0.95;
+        }
+        let mut alpha_runs: Vec<&str> = Vec::new();
+        let mut digit_runs = 0usize;
+        let bytes = w.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit() {
+                digit_runs += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
+            } else if bytes[i].is_ascii_alphabetic() {
+                let s = i;
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() { i += 1; }
+                alpha_runs.push(&w[s..i]);
+            } else {
+                i += 1;
+            }
+        }
+        let domain_tech_active = ctx.allow_alnum_infix || ctx.in_code_span;
+        if domain_tech_active {
+            if looks_like_chem_formula(w) {
+                return (0.30 - 0.25 * ctx.alnum_tolerance).max(0.05);
+            }
+            if digit_runs == 1 && alpha_runs.len() == 2 {
+                let (a0, a1) = (alpha_runs[0], alpha_runs[1]);
+                let a0_v = a0.chars().filter(|&c| is_vowel(c)).count();
+                let short_spec_shape = a0.len() <= 2 && a1.len() <= 2 && !is_rare_consonant_mash(a0) && !is_rare_consonant_mash(a1);
+                let tech_suffix = matches!(a1, "a" | "b" | "c" | "d" | "h" | "l" | "v" | "w" | "x" | "le" | "be" | "sum" | "bit" | "bits" | "byte" | "oh" | "o" | "s");
+                if (a0_v >= 1 && (tech_suffix || a1.len() <= 3) && !is_rare_consonant_mash(a1)) || short_spec_shape {
+                    return (0.38 - 0.30 * ctx.alnum_tolerance).max(0.06);
+                }
+            }
+        }
+        return 0.95;
+    }
+
+    let vowels = w.chars().filter(|&c| is_vowel(c)).count();
+    if w.len() >= 5 && vowels == 0 {
+        if (ctx.allow_short_acronyms || ctx.in_code_span) && ctx.consonant_cluster_tolerance >= 0.60 && !is_rare_consonant_mash(w) {
+            return (0.52 - 0.35 * ctx.consonant_cluster_tolerance).max(0.18);
+        }
+        return 0.90;
+    }
+    if vowels == 0 && w.len() >= 3 && !ctx.allow_short_acronyms && !ctx.in_code_span && is_rare_consonant_mash(w) {
+        return 0.72;
+    }
+    let mut streak = 0usize;
+    for ch in w.chars() {
+        if ch.is_ascii_alphabetic() && !is_vowel(ch) {
+            streak += 1;
+            if streak >= 5 {
+                if (ctx.allow_short_acronyms || ctx.in_code_span) && !is_rare_consonant_mash(w) {
+                    return (0.50 - 0.30 * ctx.consonant_cluster_tolerance).max(0.18);
+                }
+                return 0.85;
+            }
+        } else {
+            streak = 0;
+        }
+    }
+    0.0
+}
+
 pub fn noise_probability(w: &str) -> f32 {
     if w.len() <= 1 {
         return 0.0;
     }
+    if w.starts_with("0x") && w.len() >= 3 && w[2..].chars().all(|c| c.is_ascii_hexdigit()) {
+        return 0.0;
+    }
+    if w.contains('_') || w.contains('-') {
+        let segs: Vec<&str> = w.split(|c| c == '_' || c == '-').filter(|s| !s.is_empty()).collect();
+        if segs.len() >= 2 && segs.iter().all(|s| noise_probability(s) < 0.50) {
+            return 0.0;
+        }
+    }
     let has_digit = w.chars().any(|c| c.is_ascii_digit());
     let has_alpha = w.chars().any(|c| c.is_ascii_alphabetic());
-    if has_digit && has_alpha {
-        return 0.95;
+    let is_vowel = |c: char| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y');
+    let mut max_repeat = 1usize;
+    let mut cur_rep = 0usize;
+    let mut prev_ch = '\0';
+    for ch in w.chars() {
+        if ch == prev_ch && ch.is_ascii_alphabetic() {
+            cur_rep += 1;
+            max_repeat = max_repeat.max(cur_rep);
+        } else {
+            cur_rep = 1;
+            prev_ch = ch;
+        }
     }
-    let vowels = w
-        .chars()
-        .filter(|c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y'))
-        .count();
-    if w.len() >= 4 && vowels == 0 {
+    if has_digit && has_alpha {
+        let alpha_prefix = w.trim_end_matches(|c: char| c.is_ascii_digit());
+        let trailing_digits_only = !alpha_prefix.is_empty() && alpha_prefix.chars().all(|c| c.is_ascii_alphabetic());
+        if !trailing_digits_only || max_repeat >= 3 {
+            return 0.95;
+        }
+        let p_vowels = alpha_prefix.chars().filter(|&c| is_vowel(c)).count();
+        if alpha_prefix.len() >= 4 && p_vowels == 0 {
+            return 0.95;
+        }
+        return 0.0;
+    }
+    let vowels = w.chars().filter(|&c| is_vowel(c)).count();
+    if w.len() >= 5 && vowels == 0 {
         return 0.90;
+    }
+    if max_repeat >= 3 && vowels == 0 {
+        return 0.85;
     }
     let mut streak = 0usize;
     for ch in w.chars() {
-        if ch.is_ascii_alphabetic() && !matches!(ch, 'a' | 'e' | 'i' | 'o' | 'u' | 'y') {
+        if ch.is_ascii_alphabetic() && !is_vowel(ch) {
             streak += 1;
             if streak >= 5 {
                 return 0.85;
@@ -661,11 +1109,27 @@ pub struct ActorProfile {
     pub actor_id: ActorId,
     pub interactions_count: usize,
     pub last_seen_ms: u128,
+    pub primary_domain: DomainId,
+    pub domain_counts: BTreeMap<DomainId, usize>,
     pub topic_weights: BTreeMap<ConceptId, f32>,
     pub pad_sentiment: [f32; 3],
     pub quarantined: bool,
     pub total_mentions: usize,
     pub noise_mentions: usize,
+}
+
+impl ActorProfile {
+    pub fn dominant_domain(&self) -> DomainId {
+        self.domain_counts
+            .iter()
+            .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+            .map(|(&did, _)| did)
+            .unwrap_or(if self.primary_domain != 0 {
+                self.primary_domain
+            } else {
+                canonical_domain_id(GENERAL_DOMAIN_NAME)
+            })
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -772,6 +1236,31 @@ pub enum FileInterpreter {
     DetectedViaFileTool { mime: String },
     ResolvedViaWorkspaceTool { tool: String, detail: String },
     UnsupportedBinary { mime: String },
+}
+
+impl FileInterpreter {
+    /// Encode `FileInterpreter` into `(interpreter_tag, primary_str, secondary_str)` for `files_clauses.bin` v2.
+    pub fn to_wire(&self) -> (u8, &str, &str) {
+        match self {
+            Self::KnownRagText { format } => (0, format.as_str(), ""),
+            Self::KnownStructured { format } => (1, format.as_str(), ""),
+            Self::DetectedViaFileTool { mime } => (2, mime.as_str(), ""),
+            Self::ResolvedViaWorkspaceTool { tool, detail } => (3, tool.as_str(), detail.as_str()),
+            Self::UnsupportedBinary { mime } => (4, mime.as_str(), ""),
+        }
+    }
+
+    /// Decode `(interpreter_tag, primary, secondary)` from `files_clauses.bin` v2 (unknown tags fall back safely).
+    pub fn from_wire(tag: u8, primary: &str, secondary: &str) -> Self {
+        match tag {
+            0 => Self::KnownRagText { format: if primary.is_empty() { "md".into() } else { primary.to_string() } },
+            1 => Self::KnownStructured { format: primary.to_string() },
+            2 => Self::DetectedViaFileTool { mime: primary.to_string() },
+            3 => Self::ResolvedViaWorkspaceTool { tool: primary.to_string(), detail: secondary.to_string() },
+            4 => Self::UnsupportedBinary { mime: primary.to_string() },
+            _ => Self::KnownRagText { format: if primary.is_empty() { "md".into() } else { primary.to_string() } },
+        }
+    }
 }
 
 pub trait CognitiveTool: Send + Sync {

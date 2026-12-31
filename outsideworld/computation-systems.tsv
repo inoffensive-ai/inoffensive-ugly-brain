@@ -1,0 +1,45 @@
+# Grounded Computation, Operating Systems & Software Safety Knowledge (tab-separated)
+# CONCEPT	<surface>	<POS>	<domain_tags>
+# REL	<subject>	<relation>	<object>
+# ATTR	<concept>	<key>	<comma_separated_values>
+
+CONCEPT	process	Noun	computing,os,execution
+CONCEPT	thread	Noun	computing,concurrency,execution
+CONCEPT	kernel	Noun	computing,os,privilege
+CONCEPT	filesystem	Noun	computing,storage,persistence
+CONCEPT	socket	Noun	computing,ipc,network
+CONCEPT	protocol	Noun	computing,communication,contract
+CONCEPT	checksum	Noun	computing,integrity,hash
+CONCEPT	hash	Noun	computing,integrity,deterministic
+CONCEPT	snapshot	Noun	computing,state,persistence
+CONCEPT	buffer	Noun	computing,memory,ring
+CONCEPT	queue	Noun	computing,concurrency,fifo
+CONCEPT	latency	Noun	computing,performance,time
+CONCEPT	throughput	Noun	computing,performance,rate
+CONCEPT	compiler	Noun	computing,toolchain,verification
+CONCEPT	test	Noun	computing,verification,invariant
+CONCEPT	sandbox	Noun	computing,security,isolation
+CONCEPT	permission	Noun	computing,security,access
+CONCEPT	quarantine	Noun	computing,security,containment
+CONCEPT	rollback	Noun	computing,recovery,state
+CONCEPT	vector	Noun	math,representation,embedding
+CONCEPT	graph	Noun	math,structure,relation
+CONCEPT	matrix	Noun	math,linear_algebra,operator
+CONCEPT	eigenvalue	Noun	math,stability,spectrum
+CONCEPT	gradient	Noun	math,optimization,direction
+
+REL	checksum	detects	corruption
+REL	hash	identifies	file
+REL	sandbox	isolates	process
+REL	permission	gates	access
+REL	quarantine	contains	anomaly
+REL	rollback	restores	state
+REL	test	verifies	invariant
+REL	compiler	validates	code
+REL	snapshot	persists	state
+REL	queue	buffers	input
+
+ATTR	checksum	algorithm	sha256,fnv1a
+ATTR	sandbox	boundary	no_unsolicited_network,isolated_fs
+ATTR	snapshot	commit_discipline	atomic_tmp_fsync_rename
+ATTR	rollback	safety	reversible,deterministic

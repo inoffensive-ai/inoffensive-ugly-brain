@@ -1,0 +1,72 @@
+# Real-World Activity Domains & Topic Taxonomy (tab-separated priors)
+# DOMAIN	<name>	<parent>	<allow_alnum_infix>	<allow_short_acronyms>	<alnum_tol>	<consonant_tol>	<keywords_csv>
+# CONCEPT	<surface>	<POS>	<domain_tags>
+# REL	<subject>	<relation>	<object>
+# ATTR	<concept>	<key>	<comma_separated_values>
+# COUPLE	<src>	<dst>	<excitation|inhibition|modulation|reciprocity>	<gain>	<expected_return>
+
+DOMAIN	general	root	false	false	0.05	0.15	life,world,person,human,place,thing,event,time,day,work,home,question,answer,story
+DOMAIN	systems_computing	general	true	true	0.75	0.85	computer,kernel,os,firmware,uefi,efi,x86,x86_64,z80,cpu,register,memory,filesystem,socket,protocol,compiler,binary,pe32,fat32,acpi,nvme,pci,mmio,irq,boot,qemu,ovmf,utf16,sha256,crc32,struct,typedef,software,programming,debugging
+DOMAIN	mathematics_logic	general	true	true	0.60	0.75	math,algebra,geometry,calculus,matrix,vector,eigenvalue,gradient,probability,statistics,theorem,axiom,proof,graph,topology,manifold,simplex,scalar,tensor,equation,logic
+DOMAIN	physics_cosmos	general	true	true	0.55	0.70	physics,cosmology,relativity,quantum,photon,electron,proton,neutron,thermodynamics,entropy,gravity,force,momentum,energy,star,galaxy,orbit,wavelength,magnetic,optics,mechanics
+DOMAIN	chemistry_materials	general	true	true	0.75	0.70	chemistry,molecule,atom,bond,reaction,catalysis,acid,base,ion,solvent,polymer,crystal,alloy,oxide,electrode,molar,stoichiometry,h2o,co2,nacl,ch4,h2so4
+DOMAIN	biology_medicine	general	true	true	0.65	0.75	biology,medicine,cell,dna,rna,protein,enzyme,gene,metabolism,homeostasis,evolution,neuron,immune,pathology,clinical,therapy,organ,tissue,microbe,anatomy,surgery,pharmacology
+DOMAIN	psychology_cognition	general	false	true	0.15	0.35	psychology,cognition,perception,sensation,attention,memory,forgetting,conscience,awareness,emotion,sentiment,learning,metacognition,imagination,mind,behavior
+DOMAIN	ethics_philosophy_law	general	false	false	0.05	0.20	ethics,philosophy,law,morals,justice,fairness,honesty,truth,consent,dignity,freedom,contract,duty,accountability,deontic,epistemology,harm,deception,rights,responsibility
+DOMAIN	economics_finance	general	false	true	0.30	0.50	economics,finance,trade,market,price,capital,budget,accounting,risk,reciprocity,gift,recompense,logistics,supply,demand,tax,commerce,currency,investment
+DOMAIN	engineering_hardware	general	true	true	0.75	0.85	engineering,hardware,electronics,circuit,voltage,current,signal,pcb,sensor,actuator,robotics,control,thermal,mechanical,load,tolerance,gpio,i2c,spi,uart,manufacturing,cad
+DOMAIN	arts_language_history	general	false	false	0.10	0.25	arts,language,history,grammar,morphology,syntax,semantics,literature,art,music,architecture,culture,narrative,rhetoric,poetry,sculpture
+DOMAIN	daily_life_survival	general	false	false	0.10	0.25	daily,survival,nutrition,cooking,shelter,agriculture,farming,navigation,weather,first_aid,craft,sleep,clothing,travel,hygiene
+
+# Grounded Human & Organism Activity Concepts Across Real-World Topics
+CONCEPT	programming	Noun	systems_computing,engineering_hardware,work
+CONCEPT	debugging	Noun	systems_computing,engineering_hardware,verification
+CONCEPT	engineering	Noun	engineering_hardware,physics_cosmos,mathematics_logic
+CONCEPT	manufacturing	Noun	engineering_hardware,economics_finance,work
+CONCEPT	robotics	Noun	engineering_hardware,systems_computing,control
+CONCEPT	electronics	Noun	engineering_hardware,physics_cosmos,hardware
+CONCEPT	medicine	Noun	biology_medicine,chemistry_materials,care
+CONCEPT	surgery	Noun	biology_medicine,safety,skill
+CONCEPT	diagnosis	Noun	biology_medicine,psychology_cognition,epistemics
+CONCEPT	research	Noun	mathematics_logic,physics_cosmos,biology_medicine
+CONCEPT	teaching	Noun	arts_language_history,psychology_cognition,communication
+CONCEPT	learning	Noun	psychology_cognition,adaptation,memory
+CONCEPT	trade	Noun	economics_finance,social,reciprocity
+CONCEPT	accounting	Noun	economics_finance,mathematics_logic,verification
+CONCEPT	logistics	Noun	economics_finance,daily_life_survival,planning
+CONCEPT	governance	Noun	ethics_philosophy_law,economics_finance,social
+CONCEPT	auditing	Noun	ethics_philosophy_law,economics_finance,systems_computing
+CONCEPT	agriculture	Noun	daily_life_survival,biology_medicine,food
+CONCEPT	cooking	Noun	daily_life_survival,chemistry_materials,nutrition
+CONCEPT	navigation	Noun	daily_life_survival,mathematics_logic,physics_cosmos
+CONCEPT	architecture	Noun	arts_language_history,engineering_hardware,geometry
+CONCEPT	literature	Noun	arts_language_history,language,culture
+CONCEPT	music	Noun	arts_language_history,sound,pattern
+
+# Cross-Domain Causal & Functional Relations
+REL	programming	builds	software
+REL	debugging	improves	reliability
+REL	engineering	applies	physics
+REL	engineering	uses	mathematics
+REL	medicine	protects	life
+REL	diagnosis	reduces	uncertainty
+REL	research	produces	evidence
+REL	teaching	transfers	knowledge
+REL	trade	exchanges	value
+REL	accounting	tracks	capital
+REL	governance	enforces	law
+REL	auditing	verifies	accountability
+REL	agriculture	produces	food
+REL	cooking	prepares	food
+REL	navigation	guides	travel
+
+# Domain Coupling & Epistemic Metadata
+ATTR	systems_computing	lexical_syntax	alnum_identifiers,hex_constants,snake_case
+ATTR	chemistry_materials	lexical_syntax	molecular_formulas,element_symbols
+ATTR	biology_medicine	lexical_syntax	gene_symbols,clinical_acronyms
+ATTR	ethics_philosophy_law	lexical_syntax	normative_prose,deontic_constraints
+
+COUPLE	engineering	physics	excitation	0.65	0.00
+COUPLE	medicine	life	excitation	0.80	0.00
+COUPLE	auditing	trust	excitation	0.70	0.20
+COUPLE	research	uncertainty	inhibition	-0.65	0.00

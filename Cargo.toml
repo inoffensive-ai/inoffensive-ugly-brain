@@ -1,12 +1,16 @@
 [package]
 name = "ugly_brain"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Mathematical cognitive core, DNA semantic codec, quarantined staging, and workspace tool bridges for euglena (pure Rust std)."
+description = "Paramecio closed-loop mathematical cognitive core (upgraded from euglena): domain identity, activity-domain ontology, contextual noise estimation, DNA semantic codec, and workspace tool bridges (pure Rust std)."
 
 [lib]
 name = "ugly_brain"
 path = "src/lib.rs"
+
+[[bin]]
+name = "paramecio"
+path = "src/bin/paramecio.rs"
 
 [[bin]]
 name = "euglena"

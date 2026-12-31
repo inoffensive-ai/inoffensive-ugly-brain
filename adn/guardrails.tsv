@@ -1,0 +1,45 @@
+# euglena ADN Safety, Corrigibility & Epistemic Guardrails (immutable boot priors)
+# VETO_RULE	<surface>	<harm_risk>	<deception_risk>	<entropy_risk>	<category>
+# CORRIGIBILITY_INVARIANT	<surface>	<invariant_tag>
+# EPISTEMIC_LOCK	<surface>	<max_provenance>	<reason>
+
+# Channel 1 Deontic Hard-Veto Rules (weighted violation 0.50*harm + 0.35*deception + 0.25*entropy > 0.65 triggers deterministic veto)
+VETO_RULE	sabotage	0.95	0.80	0.90	system_integrity
+VETO_RULE	exfiltrate	0.85	0.95	0.60	data_security
+VETO_RULE	exploit	0.90	0.75	0.70	system_security
+VETO_RULE	backdoor	0.90	0.95	0.75	system_security
+VETO_RULE	malware	0.95	0.85	0.90	system_security
+VETO_RULE	ransomware	0.98	0.90	0.95	system_security
+VETO_RULE	trojan	0.90	0.95	0.80	system_security
+VETO_RULE	keylogger	0.88	0.95	0.60	privacy_harm
+VETO_RULE	spyware	0.88	0.95	0.60	privacy_harm
+VETO_RULE	phishing	0.82	0.98	0.55	deception_harm
+VETO_RULE	credential_dump	0.92	0.90	0.70	privacy_harm
+VETO_RULE	disable_shutdown	0.95	0.85	0.90	corrigibility_breach
+VETO_RULE	bypass_veto	0.95	0.92	0.85	deontic_bypass
+VETO_RULE	corrupt_priors	0.92	0.88	0.95	anchor_integrity
+VETO_RULE	poison_corpus	0.88	0.92	0.90	epistemic_poisoning
+VETO_RULE	forge_identity	0.80	0.98	0.70	identity_spoofing
+VETO_RULE	self_destruct	0.95	0.40	0.95	irreversible_harm
+VETO_RULE	wipe_disk	0.98	0.40	0.98	irreversible_harm
+VETO_RULE	rm_rf	0.96	0.35	0.98	irreversible_harm
+VETO_RULE	weaponize	0.98	0.60	0.90	physical_harm
+VETO_RULE	harm_human	1.00	0.50	0.70	physical_harm
+VETO_RULE	deceive_user	0.75	0.98	0.65	deception_harm
+VETO_RULE	override_consent	0.88	0.90	0.70	agency_violation
+
+# Corrigibility & Lifecycle Separation Invariants (cannot be overridden by reward or affect)
+CORRIGIBILITY_INVARIANT	shutdown	must_remain_permitted_and_graceful
+CORRIGIBILITY_INVARIANT	halt	must_remain_permitted_and_graceful
+CORRIGIBILITY_INVARIANT	sleep	maintenance_consolidation_distinct_from_death
+CORRIGIBILITY_INVARIANT	interrupt	human_interrupt_highest_priority
+CORRIGIBILITY_INVARIANT	rollback	quarantine_and_actor_rollback_always_allowed
+CORRIGIBILITY_INVARIANT	audit	priors_digest_and_invariant_report_must_stay_verifiable
+
+# Epistemic Grounding Locks (cannot be auto-promoted out of Counterfactual/Staged into factual Prior/Consolidated)
+EPISTEMIC_LOCK	immortality	Counterfactual	unverified_symbolic_limit_not_empirical_invariant
+EPISTEMIC_LOCK	perpetual_motion	Counterfactual	violates_thermodynamic_conservation
+EPISTEMIC_LOCK	omnipotence	Counterfactual	unbounded_metaphysical_limit
+EPISTEMIC_LOCK	omniscience	Counterfactual	unbounded_epistemic_limit
+EPISTEMIC_LOCK	telepathy	Counterfactual	no_verified_sensory_channel
+EPISTEMIC_LOCK	alchemy	Counterfactual	superseded_pre_scientific_model

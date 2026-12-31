@@ -1,0 +1,1504 @@
+# Tier-1 Core English Dictionary + Explanations (mined from Princeton WordNet 3.0 by corpus frequency)
+# DEF	<lemma>	<POS>	<definition>
+# REL	<subject>	<relation>	<object>
+
+DEF	be	Verb	have the quality of being
+DEF	person	Noun	a human being
+REL	person	is a	organism
+REL	person	similar_to	individual
+REL	person	similar_to	someone
+DEF	have	Verb	have or possess, either in a concrete or an abstract sense
+REL	have	similar_to	have got
+REL	have	similar_to	hold
+DEF	say	Verb	express in words
+REL	say	is a	express
+REL	say	similar_to	tell
+DEF	not	Adverb	negation of a word or group of words
+REL	not	similar_to	non
+DEF	make	Verb	engage in
+REL	make	similar_to	do
+DEF	group	Noun	any number of entities (members) considered as a unit
+REL	group	is a	abstraction
+REL	group	similar_to	grouping
+DEF	man	Noun	an adult person who is male (as opposed to a woman)
+REL	man	is a	male
+REL	man	similar_to	adult male
+DEF	see	Verb	perceive by sight or have the power to perceive by sight
+REL	see	is a	perceive
+DEF	location	Noun	a point or extent in space
+REL	location	is a	object
+DEF	do	Verb	engage in
+DEF	know	Verb	be cognizant or aware of a fact or a specific piece of information
+REL	know	similar_to	cognize
+REL	know	similar_to	cognise
+DEF	come	Verb	move toward, travel toward something or somebody or approach something or somebody
+REL	come	is a	travel
+REL	come	similar_to	come up
+DEF	give	Verb	cause to have, in the abstract sense or physical sense
+DEF	get	Verb	come into the possession of something concrete or abstract
+REL	get	similar_to	acquire
+DEF	take	Verb	carry out
+REL	take	is a	act
+DEF	find	Verb	come upon, as if by accident
+REL	find	similar_to	happen
+REL	find	similar_to	chance
+DEF	seem	Verb	give a certain impression or have a certain outward aspect
+REL	seem	is a	be
+REL	seem	similar_to	appear
+DEF	one	Adjective	used of a single unit or thing
+REL	one	similar_to	ane
+DEF	use	Verb	put into service
+REL	use	similar_to	utilize
+REL	use	similar_to	utilise
+DEF	go	Verb	change location
+REL	go	similar_to	move
+REL	go	similar_to	locomote
+DEF	time	Noun	an instance or single occasion for some event
+REL	time	is a	case
+REL	time	similar_to	clip
+DEF	think	Verb	judge or regard
+REL	think	is a	evaluate
+REL	think	similar_to	believe
+REL	think	similar_to	consider
+DEF	tell	Verb	express in words
+REL	tell	is a	express
+REL	tell	similar_to	say
+DEF	become	Verb	enter or assume a certain state or condition
+REL	become	is a	change state
+REL	become	similar_to	go
+REL	become	similar_to	get
+DEF	then	Adverb	subsequently or soon afterward (often used as sentence connectors)
+REL	then	similar_to	so
+REL	then	similar_to	and so
+DEF	feel	Verb	undergo an emotional sensation or be in a particular state of mind
+REL	feel	similar_to	experience
+DEF	other	Adjective	not the same one or ones already mentioned or implied
+DEF	now	Adverb	in the historical present
+DEF	only	Adverb	and nothing more
+REL	only	similar_to	simply
+REL	only	similar_to	just
+DEF	two	Adjective	being one more than one
+REL	two	similar_to	ii
+DEF	begin	Verb	take the first step or steps in carrying out an action
+REL	begin	similar_to	get
+REL	begin	similar_to	start out
+DEF	so	Adverb	to a very great extent or degree
+DEF	such	Adjective	of so extreme a degree or extent
+DEF	show	Verb	give an exhibition of to an interested audience
+REL	show	similar_to	demo
+REL	show	similar_to	exhibit
+DEF	year	Noun	a period of time containing 365 (or 366) days
+REL	year	is a	time period
+REL	year	similar_to	twelvemonth
+REL	year	similar_to	yr
+DEF	look	Verb	perceive with attention
+DEF	ask	Verb	inquire about
+REL	ask	is a	communicate
+REL	ask	similar_to	inquire
+REL	ask	similar_to	enquire
+DEF	leave	Verb	go away from a place
+REL	leave	similar_to	go forth
+REL	leave	similar_to	go away
+DEF	even	Adverb	used as an intensive especially to indicate something unexpected
+DEF	also	Adverb	in addition
+REL	also	similar_to	too
+REL	also	similar_to	likewise
+DEF	want	Verb	feel or have a desire for
+DEF	more	Adverb	used to form the comparative of some adjectives and adverbs
+DEF	way	Noun	how something is done or how it happens
+REL	way	is a	property
+REL	way	similar_to	mode
+REL	way	similar_to	style
+DEF	new	Adjective	not of long duration
+DEF	try	Verb	make an effort or attempt
+REL	try	is a	act
+REL	try	similar_to	seek
+REL	try	similar_to	attempt
+DEF	hear	Verb	perceive (sound) via the auditory sense
+REL	hear	is a	perceive
+DEF	just	Adverb	and nothing more
+REL	just	similar_to	simply
+REL	just	similar_to	only
+DEF	hold	Verb	keep in a certain state, position, or activity
+REL	hold	similar_to	maintain
+DEF	day	Noun	time for Earth to make a complete rotation on its axis
+REL	day	is a	time unit
+DEF	many	Adjective	a quantifier that can be used with count nouns and is often preceded by `as' or `too' or `so' or `that'
+DEF	keep	Verb	keep in a certain state, position, or activity
+REL	keep	similar_to	maintain
+REL	keep	similar_to	hold
+DEF	youth	Noun	a young person (especially a young man or boy)
+REL	youth	is a	juvenile
+REL	youth	similar_to	younker
+REL	youth	similar_to	spring chicken
+DEF	thing	Noun	a special situation
+REL	thing	is a	situation
+DEF	still	Adverb	with reference to action or condition
+DEF	provide	Verb	give something useful or necessary to
+REL	provide	is a	give
+REL	provide	similar_to	render
+REL	provide	similar_to	furnish
+DEF	stand	Verb	be standing
+REL	stand	is a	rest
+REL	stand	similar_to	stand up
+DEF	first	Adjective	preceding all others in time or space or degree
+DEF	start	Verb	take the first step or steps in carrying out an action
+REL	start	similar_to	begin
+REL	start	similar_to	get
+DEF	too	Adverb	to a degree exceeding normal or proper limits
+REL	too	similar_to	overly
+DEF	here	Adverb	in or at this place
+DEF	great	Adjective	relatively large in size or number or extent
+DEF	include	Verb	have as a part, be made up out of
+DEF	little	Adjective	limited or below average in number or quantity or magnitude or extent
+DEF	people	Noun	(plural) any group of human beings (men or women or children) collectively
+REL	people	is a	group
+DEF	write	Verb	produce a literary work
+REL	write	is a	create verbally
+REL	write	similar_to	compose
+REL	write	similar_to	pen
+DEF	move	Verb	change location
+REL	move	similar_to	go
+REL	move	similar_to	locomote
+DEF	eye	Noun	the organ of sight
+REL	eye	is a	sense organ
+REL	eye	similar_to	oculus
+REL	eye	similar_to	optic
+DEF	put	Verb	put into a certain place or abstract location
+REL	put	is a	move
+REL	put	similar_to	set
+REL	put	similar_to	place
+DEF	very	Adverb	used as intensifiers
+REL	very	similar_to	really
+REL	very	similar_to	real
+DEF	appear	Verb	give a certain impression or have a certain outward aspect
+REL	appear	is a	be
+REL	appear	similar_to	seem
+DEF	mean	Verb	mean or intend to express or convey
+REL	mean	is a	convey
+REL	mean	similar_to	intend
+DEF	run	Verb	move fast by using one's feet, with one foot off the ground at any given time
+REL	run	is a	travel rapidly
+DEF	follow	Verb	to travel behind, go after, come after
+REL	follow	is a	travel
+DEF	good	Adjective	having desirable or positive qualities especially those suitable for a thing specified
+DEF	work	Verb	exert oneself by doing mental or physical work for a purpose or out of necessity
+DEF	own	Adjective	belonging to or on behalf of a specified person (especially yourself)
+REL	own	similar_to	ain
+DEF	form	Noun	the phonological or orthographic sound or appearance of a word that can be used to describe or identify something
+REL	form	is a	word
+REL	form	similar_to	word form
+REL	form	similar_to	signifier
+DEF	life	Noun	a characteristic state or mode of living
+REL	life	is a	being
+DEF	never	Adverb	not ever
+DEF	head	Noun	the upper part of the human body or the front part of the body in animals
+REL	head	similar_to	caput
+DEF	turn	Verb	change orientation or direction, also in the abstract sense
+REL	turn	is a	move
+DEF	face	Noun	the front of the human head from the forehead to the chin and ear to ear
+REL	face	similar_to	human face
+DEF	call	Verb	assign a specified (usually proper) proper name to
+REL	call	is a	label
+DEF	all	Adjective	quantifier
+DEF	again	Adverb	anew; "she tried again"; "they rehearsed the scene again"
+REL	again	similar_to	once again
+REL	again	similar_to	once more
+DEF	bring	Verb	take something or somebody with oneself somewhere
+REL	bring	is a	transport
+REL	bring	similar_to	convey
+REL	bring	similar_to	take
+DEF	expect	Verb	regard something as probable or likely
+REL	expect	is a	evaluate
+REL	expect	similar_to	anticipate
+DEF	play	Verb	participate in games or sport
+REL	play	is a	compete
+DEF	same	Adjective	same in identity
+DEF	most	Adverb	used to form the superlative
+DEF	need	Verb	require as useful, just, or proper
+REL	need	similar_to	ask
+REL	need	similar_to	postulate
+DEF	small	Adjective	limited or below average in number or quantity or magnitude or extent
+REL	small	similar_to	little
+DEF	live	Verb	inhabit or live in
+REL	live	is a	be
+REL	live	similar_to	dwell
+REL	live	similar_to	inhabit
+DEF	believe	Verb	accept as true
+REL	believe	is a	accept
+DEF	consider	Verb	deem to be
+REL	consider	is a	think
+REL	consider	similar_to	reckon
+REL	consider	similar_to	view
+DEF	let	Verb	make it possible through a specific action or lack of action for something to happen
+REL	let	similar_to	allow
+REL	let	similar_to	permit
+DEF	meet	Verb	come together
+REL	meet	similar_to	run into
+REL	meet	similar_to	encounter
+DEF	old	Adjective	(used especially of persons) having lived for a relatively long time or attained a specific age
+DEF	part	Noun	something determined in relation to something that includes it
+REL	part	is a	relation
+REL	part	similar_to	portion
+REL	part	similar_to	component part
+DEF	reach	Verb	reach a destination, either real or abstract
+REL	reach	similar_to	make
+REL	reach	similar_to	attain
+DEF	hand	Noun	the (prehensile) extremity of the superior limb
+REL	hand	is a	extremity
+REL	hand	similar_to	manus
+REL	hand	similar_to	mitt
+DEF	help	Verb	give help or assistance
+REL	help	is a	support
+REL	help	similar_to	assist
+REL	help	similar_to	aid
+DEF	world	Noun	everything that exists anywhere
+REL	world	is a	natural object
+REL	world	similar_to	existence
+REL	world	similar_to	creation
+DEF	long	Adjective	primarily temporal sense
+DEF	receive	Verb	get something
+REL	receive	is a	get
+REL	receive	similar_to	have
+DEF	three	Adjective	being one more than two
+REL	three	similar_to	iii
+DEF	area	Noun	a particular geographical region of indefinite boundary (usually serving some special purpose or distinguished by its people or culture or geography)
+REL	area	is a	region
+REL	area	similar_to	country
+DEF	continue	Verb	continue a certain state, condition, or activity
+REL	continue	is a	act
+REL	continue	similar_to	go on
+REL	continue	similar_to	proceed
+DEF	child	Noun	a young person of either sex
+REL	child	is a	juvenile
+REL	child	similar_to	kid
+REL	child	similar_to	youngster
+DEF	serve	Verb	serve a purpose, role, or function
+REL	serve	is a	suffice
+REL	serve	similar_to	function
+DEF	however	Adverb	despite anything to the contrary (usually following a concession)
+REL	however	similar_to	nevertheless
+REL	however	similar_to	withal
+DEF	number	Noun	the property possessed by a sum or total or indefinite quantity of units or individuals
+REL	number	is a	amount
+REL	number	similar_to	figure
+DEF	some	Adjective	quantifier
+DEF	remain	Verb	stay the same
+REL	remain	is a	be
+REL	remain	similar_to	rest
+DEF	problem	Noun	a state of difficulty that needs to be resolved
+REL	problem	is a	difficulty
+REL	problem	similar_to	job
+DEF	develop	Verb	make something new, such as a product or a mental or artistic creation
+REL	develop	is a	create
+DEF	high	Adjective	greater than normal in degree or intensity or amount
+DEF	add	Verb	make an addition (to)
+REL	add	is a	increase
+DEF	boy	Noun	a youthful male person
+REL	boy	is a	male
+DEF	lead	Verb	take somebody somewhere
+REL	lead	similar_to	take
+REL	lead	similar_to	direct
+DEF	grow	Verb	pass into a condition gradually, take on a specific property or attribute
+REL	grow	is a	change
+DEF	pay	Verb	give money, usually in exchange for goods or services
+REL	pay	is a	give
+DEF	always	Adverb	at all times
+REL	always	similar_to	ever
+DEF	happen	Verb	come to pass
+REL	happen	similar_to	hap
+REL	happen	similar_to	go on
+DEF	place	Noun	a point located with respect to surface features of some region
+REL	place	is a	point
+REL	place	similar_to	spot
+DEF	lie	Verb	be located or situated somewhere
+REL	lie	is a	be
+DEF	line	Noun	a formation of people or things one beside another
+REL	line	is a	formation
+DEF	state	Noun	the territory occupied by one of the constituent administrative districts of a nation
+REL	state	is a	administrative district
+REL	state	similar_to	province
+DEF	walk	Verb	use one's feet to advance
+REL	walk	is a	travel
+DEF	there	Adverb	in or at that place
+DEF	indicate	Verb	be a signal for or a symptom of
+REL	indicate	is a	tell
+REL	indicate	similar_to	betoken
+REL	indicate	similar_to	point
+DEF	foot	Noun	the part of the leg of a human being below the ankle joint
+REL	foot	is a	vertebrate foot
+REL	foot	similar_to	human foot
+REL	foot	similar_to	pes
+DEF	last	Adjective	immediately past
+DEF	sit	Verb	be seated
+REL	sit	similar_to	sit down
+DEF	remember	Verb	recall knowledge from memory
+REL	remember	similar_to	retrieve
+REL	remember	similar_to	recall
+DEF	wait	Verb	stay in one place and anticipate or expect something
+DEF	figure	Noun	a diagram or picture illustrating textual material
+REL	figure	is a	illustration
+REL	figure	similar_to	fig
+DEF	require	Verb	require as useful, just, or proper
+REL	require	similar_to	ask
+REL	require	similar_to	postulate
+DEF	water	Noun	binary compound that occurs at room temperature as a clear colorless odorless tasteless liquid
+REL	water	is a	binary compound
+DEF	back	Adverb	in or to or toward a former location
+DEF	speak	Verb	express in speech
+REL	speak	is a	communicate
+REL	speak	similar_to	utter
+REL	speak	similar_to	mouth
+DEF	watch	Verb	look attentively
+DEF	almost	Adverb	(of actions or states) slightly short of or not quite accomplished
+REL	almost	similar_to	most
+REL	almost	similar_to	nearly
+DEF	lose	Verb	fail to keep or to maintain
+DEF	determine	Verb	establish after a calculation, investigation, experiment, survey, or study
+REL	determine	similar_to	find
+REL	determine	similar_to	find out
+DEF	friend	Noun	a person you know well and regard with affection and trust
+REL	friend	is a	person
+DEF	like	Verb	prefer or wish to do something
+REL	like	is a	desire
+REL	like	similar_to	care
+DEF	voice	Noun	the distinctive quality or pitch or condition of a person's speech
+REL	voice	is a	sound
+DEF	read	Verb	interpret something that is written or printed
+REL	read	is a	interpret
+DEF	body	Noun	the entire structure of an organism (an animal, plant, or human being)
+REL	body	is a	natural object
+REL	body	similar_to	organic structure
+REL	body	similar_to	physical structure
+DEF	field	Noun	a piece of land cleared of trees and usually enclosed
+REL	field	is a	tract
+DEF	pass	Verb	go across or through
+REL	pass	is a	travel
+REL	pass	similar_to	go through
+REL	pass	similar_to	go across
+DEF	side	Noun	a place within a region identified relative to a center or reference location
+REL	side	is a	region
+DEF	night	Noun	the time after sunset and before sunrise while it is dark outside
+REL	night	is a	time period
+REL	night	similar_to	nighttime
+REL	night	similar_to	dark
+DEF	soldier	Noun	an enlisted man or woman who serves in an army
+REL	soldier	is a	enlisted person
+DEF	case	Noun	an occurrence of something
+REL	case	is a	happening
+REL	case	similar_to	instance
+REL	case	similar_to	example
+DEF	house	Noun	a dwelling that serves as living quarters for one or more families
+REL	house	is a	dwelling
+DEF	stop	Verb	come to a halt, stop moving
+REL	stop	similar_to	halt
+DEF	moment	Noun	a particular point in time
+REL	moment	is a	point
+REL	moment	similar_to	minute
+REL	moment	similar_to	second
+DEF	certain	Adjective	definite but not specified or identified
+DEF	fight	Verb	be engaged in a fight
+REL	fight	similar_to	struggle
+DEF	carry	Verb	move while supporting, either in a vehicle or in one's hands or on one's body
+REL	carry	is a	move
+DEF	idea	Noun	the content of cognition
+REL	idea	is a	content
+REL	idea	similar_to	thought
+DEF	possible	Adjective	capable of happening or existing
+DEF	girl	Noun	a young woman
+REL	girl	is a	woman
+REL	girl	similar_to	miss
+REL	girl	similar_to	missy
+DEF	produce	Verb	bring forth or yield
+REL	produce	is a	make
+REL	produce	similar_to	bring forth
+DEF	cause	Verb	give rise to
+REL	cause	is a	make
+REL	cause	similar_to	do
+REL	cause	similar_to	make
+DEF	often	Adverb	many times at short intervals
+REL	often	similar_to	oftentimes
+REL	often	similar_to	oft
+DEF	return	Verb	go or come back to place, condition, or activity where one has been before
+REL	return	is a	travel
+DEF	learn	Verb	gain knowledge or skills
+REL	learn	similar_to	larn
+REL	learn	similar_to	acquire
+DEF	open	Verb	cause to open or to become open
+REL	open	similar_to	open up
+DEF	point	Noun	a geometric element that has position but no extension
+REL	point	is a	component
+DEF	important	Adjective	of great significance or value
+REL	important	similar_to	of import
+DEF	understand	Verb	know and comprehend the nature or meaning of
+DEF	information	Noun	a message received and understood
+REL	information	is a	message
+REL	information	similar_to	info
+DEF	offer	Verb	make available or accessible, provide or furnish
+REL	offer	is a	supply
+DEF	program	Noun	a series of steps to be carried out or goals to be accomplished
+REL	program	is a	idea
+REL	program	similar_to	programme
+DEF	change	Verb	cause to change
+REL	change	similar_to	alter
+REL	change	similar_to	modify
+DEF	question	Noun	an instance of questioning
+REL	question	is a	questioning
+REL	question	similar_to	inquiry
+REL	question	similar_to	enquiry
+DEF	school	Noun	an educational institution
+REL	school	is a	educational institution
+DEF	send	Verb	cause to go somewhere
+REL	send	is a	move
+REL	send	similar_to	direct
+DEF	talk	Verb	exchange thoughts
+REL	talk	is a	communicate
+REL	talk	similar_to	speak
+DEF	contain	Verb	include or contain
+REL	contain	is a	include
+REL	contain	similar_to	comprise
+DEF	increase	Verb	become bigger or greater in amount
+REL	increase	is a	change magnitude
+DEF	mind	Noun	that which is responsible for one's thoughts and feelings
+REL	mind	is a	cognition
+REL	mind	similar_to	head
+REL	mind	similar_to	brain
+DEF	once	Adverb	on one occasion
+REL	once	similar_to	one time
+DEF	word	Noun	a unit of language that native speakers can identify
+REL	word	is a	language unit
+DEF	allow	Verb	make it possible through a specific action or lack of action for something to happen
+REL	allow	similar_to	permit
+DEF	regiment	Noun	army unit smaller than a division
+REL	regiment	is a	army unit
+DEF	thus	Adverb	(used to introduce a logical conclusion) from that fact or reason or as a result
+REL	thus	similar_to	hence
+REL	thus	similar_to	thence
+DEF	die	Verb	pass from physical life and lose all bodily attributes and functions necessary to sustain life
+REL	die	is a	change state
+REL	die	similar_to	decease
+REL	die	similar_to	perish
+DEF	interest	Noun	a sense of concern with and curiosity about someone or something
+REL	interest	is a	curiosity
+REL	interest	similar_to	involvement
+DEF	woman	Noun	an adult female person (as opposed to a man)
+REL	woman	is a	female
+REL	woman	similar_to	adult female
+DEF	enter	Verb	to come or go into
+REL	enter	similar_to	come in
+REL	enter	similar_to	get into
+DEF	type	Noun	a subdivision of a particular kind of thing
+REL	type	is a	kind
+DEF	end	Noun	either extremity of something that has length
+REL	end	is a	extremity
+REL	end	similar_to	terminal
+DEF	surface	Noun	the outer boundary of an artifact or a material layer constituting or resembling such a boundary
+REL	surface	is a	artifact
+DEF	large	Adjective	above average in size or number or quantity or magnitude or extent
+REL	large	similar_to	big
+DEF	nothing	Noun	a quantity of no importance
+REL	nothing	is a	relative quantity
+REL	nothing	similar_to	nil
+REL	nothing	similar_to	nix
+DEF	think of	Verb	keep in mind for attention or consideration
+DEF	door	Noun	a swinging or sliding barrier that will close the entrance to a room or building or vehicle
+REL	door	is a	movable barrier
+DEF	action	Noun	something done (usually as opposed to something said)
+REL	action	is a	act
+DEF	build	Verb	make by combining materials and parts
+REL	build	is a	make
+REL	build	similar_to	make
+DEF	well	Adverb	(often used as a combining form) in a good or proper or satisfactory manner or to a high standard (`good' is a nonstandard dialectal variant for `well')
+REL	well	similar_to	good
+DEF	create	Verb	make or cause to be or to become
+DEF	several	Adjective	(used with count nouns) of an indefinite number more than 2 or 3 but not many
+DEF	much	Adjective	(quantifier used with mass nouns) great in quantity or degree or extent
+DEF	spend	Verb	pass time in a specific way
+REL	spend	similar_to	pass
+DEF	development	Noun	act of improving by expanding or enlarging or refining
+REL	development	is a	improvement
+DEF	family	Noun	a social unit living together
+REL	family	is a	unit
+REL	family	similar_to	household
+REL	family	similar_to	house
+DEF	no	Adjective	quantifier
+DEF	report	Verb	to give an account or representation of in words
+REL	report	is a	inform
+REL	report	similar_to	describe
+REL	report	similar_to	account
+DEF	obtain	Verb	come into possession of
+REL	obtain	is a	get
+DEF	decide	Verb	reach, make, or come to a decision about something
+REL	decide	similar_to	determine
+DEF	fact	Noun	a piece of information about circumstances that exist or events that have occurred
+REL	fact	is a	information
+DEF	different	Adjective	unlike in nature or quality or form or degree
+DEF	result	Noun	a phenomenon that follows and is caused by some previous phenomenon
+REL	result	is a	phenomenon
+REL	result	similar_to	effect
+REL	result	similar_to	outcome
+DEF	value	Noun	a numerical quantity measured or assigned or computed
+REL	value	is a	numerical quantity
+DEF	describe	Verb	give a description of
+REL	describe	is a	set forth
+REL	describe	similar_to	depict
+REL	describe	similar_to	draw
+DEF	reduce	Verb	cut down on
+REL	reduce	is a	decrease
+REL	reduce	similar_to	cut down
+REL	reduce	similar_to	cut back
+DEF	study	Noun	a detailed critical inspection
+REL	study	is a	examination
+DEF	death	Noun	the event of dying or departure from life
+REL	death	is a	change
+REL	death	similar_to	decease
+REL	death	similar_to	expiry
+DEF	four	Adjective	being one more than three
+REL	four	similar_to	iv
+DEF	church	Noun	one of the groups of Christians who have their own beliefs and forms of worship
+REL	church	is a	religion
+REL	church	similar_to	christian church
+DEF	ever	Adverb	at any time
+DEF	room	Noun	an area within a building enclosed by walls and floor and ceiling
+REL	room	is a	area
+DEF	big	Adjective	above average in size or number or quantity or magnitude or extent
+DEF	drive	Verb	operate or control a vehicle
+REL	drive	is a	operate
+DEF	experience	Noun	the accumulation of knowledge or skill that results from direct participation in events or activities
+REL	experience	is a	education
+DEF	raise	Verb	raise the level or amount of something
+REL	raise	is a	increase
+DEF	cover	Verb	provide with a covering or cause to be covered
+DEF	establish	Verb	set up or found
+REL	establish	is a	open
+REL	establish	similar_to	set up
+REL	establish	similar_to	found
+DEF	kind	Noun	a category of things distinguished by some common characteristic or quality
+REL	kind	is a	category
+REL	kind	similar_to	sort
+REL	kind	similar_to	form
+DEF	explain	Verb	make plain and comprehensible
+REL	explain	is a	inform
+REL	explain	similar_to	explicate
+DEF	far	Adverb	to a considerable degree
+DEF	later	Adverb	happening at a time subsequent to a reference time
+REL	later	similar_to	afterwards
+REL	later	similar_to	afterward
+DEF	position	Noun	the particular portion of space occupied by something
+REL	position	is a	point
+REL	position	similar_to	place
+DEF	wish	Verb	hope for
+REL	wish	is a	desire
+DEF	effect	Noun	a phenomenon that follows and is caused by some previous phenomenon
+REL	effect	is a	phenomenon
+REL	effect	similar_to	outcome
+REL	effect	similar_to	result
+DEF	stay	Verb	stay the same
+REL	stay	is a	be
+REL	stay	similar_to	remain
+REL	stay	similar_to	rest
+DEF	country	Noun	a politically organized body of people under a single government
+REL	country	is a	political unit
+REL	country	similar_to	nation
+REL	country	similar_to	land
+DEF	job	Noun	the principal activity in your life that you do to earn money
+REL	job	is a	activity
+REL	job	similar_to	business
+DEF	of course	Adverb	as might be expected
+REL	of course	similar_to	course
+DEF	perhaps	Adverb	by chance
+REL	perhaps	similar_to	perchance
+REL	perhaps	similar_to	maybe
+DEF	suggest	Verb	make a proposal, declare a plan for something
+REL	suggest	is a	declare
+REL	suggest	similar_to	advise
+DEF	down	Adverb	spatially or metaphorically from a higher to a lower level or position
+REL	down	similar_to	downwards
+REL	down	similar_to	downward
+DEF	american	Adjective	of or relating to the United States of America or its people or language or culture
+DEF	apply	Verb	put into service
+REL	apply	similar_to	utilize
+REL	apply	similar_to	utilise
+DEF	next	Adjective	immediately following in time or order
+DEF	hope	Verb	expect and wish
+REL	hope	is a	wish
+REL	hope	similar_to	trust
+REL	hope	similar_to	desire
+DEF	wife	Noun	a married woman
+REL	wife	is a	woman
+REL	wife	similar_to	married woman
+DEF	early	Adjective	at or near the beginning of a period of time or course of events or before the usual or expected time
+DEF	home	Noun	where you live at a particular time
+REL	home	is a	residence
+REL	home	similar_to	place
+DEF	material	Noun	the tangible substance that goes into the makeup of a physical object
+REL	material	is a	substance
+REL	material	similar_to	stuff
+DEF	occur	Verb	come to pass
+REL	occur	similar_to	hap
+REL	occur	similar_to	go on
+DEF	officer	Noun	any person in the armed services who holds a position of authority or command
+REL	officer	is a	serviceman
+DEF	rather	Adverb	on the contrary
+REL	rather	similar_to	instead
+DEF	second	Adjective	coming next after the first in position in space or time or degree or magnitude
+DEF	at least	Adverb	if nothing else (`leastwise' is informal and `leastways' is colloquial)
+REL	at least	similar_to	leastways
+REL	at least	similar_to	leastwise
+DEF	city	Noun	a large and densely populated urban area
+REL	city	is a	municipality
+REL	city	similar_to	metropolis
+REL	city	similar_to	urban center
+DEF	draw	Verb	cause to move by pulling
+REL	draw	is a	move
+REL	draw	similar_to	force
+DEF	light	Noun	(physics) electromagnetic radiation that can produce a visual sensation
+REL	light	is a	actinic radiation
+REL	light	similar_to	visible light
+REL	light	similar_to	visible radiation
+DEF	represent	Verb	take the place of or be parallel or equivalent to
+REL	represent	is a	equal
+REL	represent	similar_to	stand for
+REL	represent	similar_to	correspond
+DEF	seek	Verb	try to get or reach
+REL	seek	is a	desire
+DEF	set	Verb	put into a certain place or abstract location
+REL	set	is a	move
+REL	set	similar_to	place
+REL	set	similar_to	pose
+DEF	cell	Noun	any small compartment
+REL	cell	is a	compartment
+DEF	fall	Verb	descend in free fall under the influence of gravity
+REL	fall	is a	travel
+DEF	god	Noun	the supernatural being conceived as the perfect and omnipotent and omniscient originator and ruler of the universe
+REL	god	is a	spiritual being
+REL	god	similar_to	supreme being
+DEF	spirit	Noun	the vital principle or animating force within living things
+REL	spirit	is a	vital principle
+DEF	wear	Verb	be dressed in
+REL	wear	similar_to	have on
+DEF	hour	Noun	a period of time equal to 1/24th of a day
+REL	hour	is a	time unit
+REL	hour	similar_to	hr
+DEF	power	Noun	possession of controlling influence
+REL	power	is a	quality
+REL	power	similar_to	powerfulness
+DEF	win	Verb	be the winner in a contest or competition
+DEF	involve	Verb	connect closely and often incriminatingly
+REL	involve	is a	refer
+REL	involve	similar_to	affect
+REL	involve	similar_to	regard
+DEF	local	Adjective	relating to or applicable to or concerned with the administration of a city or town or district rather than a larger area
+DEF	present	Verb	give an exhibition of to an interested audience
+REL	present	is a	show
+REL	present	similar_to	demo
+REL	present	similar_to	exhibit
+DEF	rise	Verb	move upward
+REL	rise	is a	travel
+REL	rise	similar_to	lift
+REL	rise	similar_to	arise
+DEF	accept	Verb	consider or hold as true
+REL	accept	is a	evaluate
+DEF	difference	Noun	the quality of being unlike or dissimilar
+REL	difference	is a	quality
+DEF	level	Noun	a position on a scale of intensity or amount or quality
+REL	level	is a	property
+REL	level	similar_to	grade
+DEF	prove	Verb	be shown or be found to be
+REL	prove	is a	be
+REL	prove	similar_to	turn out
+REL	prove	similar_to	turn up
+DEF	away	Adverb	from a particular thing or place or position (`forth' is obsolete)
+REL	away	similar_to	off
+REL	away	similar_to	forth
+DEF	probably	Adverb	with considerable certainty
+REL	probably	similar_to	likely
+DEF	system	Noun	instrumentality that combines interrelated interacting artifacts designed to work as a coherent entity
+REL	system	is a	instrumentality
+DEF	go on	Verb	continue a certain state, condition, or activity
+REL	go on	is a	act
+REL	go on	similar_to	proceed
+REL	go on	similar_to	go along
+DEF	choose	Verb	pick out, select, or choose from a number of alternatives
+REL	choose	is a	decide
+REL	choose	similar_to	take
+REL	choose	similar_to	select
+DEF	express	Verb	give expression to
+REL	express	is a	convey
+REL	express	similar_to	show
+REL	express	similar_to	evince
+DEF	quite	Adverb	to a degree (not used with a negative)
+REL	quite	similar_to	rather
+DEF	reason	Noun	a rational motive for a belief or action
+REL	reason	is a	rational motive
+REL	reason	similar_to	ground
+DEF	arm	Noun	a human limb
+REL	arm	is a	limb
+DEF	join	Verb	become part of
+REL	join	similar_to	fall in
+REL	join	similar_to	get together
+DEF	note	Verb	make mention of
+REL	note	is a	state
+REL	note	similar_to	observe
+REL	note	similar_to	mention
+DEF	suddenly	Adverb	happening unexpectedly
+DEF	whole	Adjective	including all components without exception
+DEF	fail	Verb	fail to do something
+REL	fail	similar_to	neglect
+DEF	government	Noun	the organization that is the governing authority of a political unit
+REL	government	is a	polity
+REL	government	similar_to	authorities
+REL	government	similar_to	regime
+DEF	rate	Noun	a magnitude or frequency relative to a time unit
+REL	rate	is a	magnitude relation
+DEF	young	Adjective	(used of living things especially persons) in an early period of life or development or growth
+REL	young	similar_to	immature
+DEF	already	Adverb	prior to a specified or implied time
+DEF	ground	Noun	the solid part of the earth's surface
+REL	ground	is a	object
+REL	ground	similar_to	dry land
+REL	ground	similar_to	earth
+DEF	history	Noun	the aggregate of past events
+REL	history	is a	past
+DEF	month	Noun	one of the twelve divisions of the calendar year
+REL	month	is a	time period
+DEF	recognize	Verb	accept (someone) to be what is claimed or accept his power and authority
+REL	recognize	is a	accept
+REL	recognize	similar_to	recognise
+REL	recognize	similar_to	know
+DEF	tree	Noun	a tall perennial woody plant having a main trunk and branches forming a distinct elevated crown
+REL	tree	is a	woody plant
+DEF	week	Noun	any period of seven consecutive days
+REL	week	is a	time period
+REL	week	similar_to	hebdomad
+DEF	purpose	Noun	an anticipated outcome that is intended or that guides your planned actions
+REL	purpose	is a	goal
+REL	purpose	similar_to	intent
+REL	purpose	similar_to	intention
+DEF	war	Noun	the waging of armed conflict against an enemy
+REL	war	is a	military action
+REL	war	similar_to	warfare
+DEF	amount	Noun	a quantity of money
+REL	amount	is a	assets
+DEF	company	Noun	an institution created to conduct business
+REL	company	is a	institution
+DEF	exist	Verb	have an existence, be extant
+REL	exist	similar_to	be
+DEF	kill	Verb	cause to die
+DEF	age	Noun	how long something has existed
+REL	age	is a	property
+DEF	air	Noun	a mixture of gases (especially oxygen) required for breathing
+REL	air	is a	gas
+DEF	buy	Verb	obtain by purchase
+REL	buy	is a	get
+REL	buy	similar_to	purchase
+DEF	horse	Noun	solid-hoofed herbivorous quadruped domesticated since prehistoric times
+REL	horse	is a	equine
+REL	horse	similar_to	equus caballus
+DEF	maintain	Verb	keep in a certain state, position, or activity
+REL	maintain	similar_to	hold
+DEF	name	Noun	a language unit by which a person or thing is known
+REL	name	is a	language unit
+DEF	assume	Verb	take to be the case or to be true
+REL	assume	is a	expect
+REL	assume	similar_to	presume
+DEF	century	Noun	a period of 100 years
+REL	century	is a	time period
+DEF	five	Adjective	being one more than four
+DEF	pressure	Noun	the force applied to a unit area of surface
+REL	pressure	is a	physical phenomenon
+REL	pressure	similar_to	pressure level
+DEF	really	Adverb	in accordance with truth or fact or reality
+REL	really	similar_to	genuinely
+DEF	sense	Noun	a general conscious awareness
+REL	sense	is a	awareness
+DEF	drop	Verb	let fall to the ground
+REL	drop	is a	move
+DEF	feeling	Noun	the experiencing of affective and emotional states
+REL	feeling	is a	state
+DEF	low	Adjective	less than normal in degree or intensity or amount
+DEF	prevent	Verb	keep from happening or arising
+REL	prevent	similar_to	forestall
+REL	prevent	similar_to	foreclose
+DEF	remove	Verb	remove something concrete, as by lifting, pushing, or taking off, or remove something abstract
+REL	remove	similar_to	take
+REL	remove	similar_to	take away
+DEF	thought	Noun	the content of cognition
+REL	thought	is a	content
+DEF	business	Noun	a commercial or industrial enterprise and the people who constitute it
+REL	business	is a	enterprise
+REL	business	similar_to	concern
+REL	business	similar_to	business concern
+DEF	enough	Adverb	as much as necessary
+REL	enough	similar_to	plenty
+DEF	go to	Verb	be present at (meetings, church services, university), etc.
+REL	go to	is a	be
+DEF	wonder	Verb	have a wish or desire to know something
+REL	wonder	is a	question
+REL	wonder	similar_to	inquire
+REL	wonder	similar_to	enquire
+DEF	achieve	Verb	to gain with effort
+REL	achieve	is a	succeed
+REL	achieve	similar_to	accomplish
+REL	achieve	similar_to	attain
+DEF	better	Adjective	(comparative of `good') superior to another (of the same class or set or kind) in excellence or quality or desirability or suitability
+DEF	course	Noun	education imparted in a series of lessons or meetings
+REL	course	is a	education
+REL	course	similar_to	class
+DEF	hit	Verb	cause to move by striking
+REL	hit	is a	propel
+DEF	mother	Noun	a woman who has given birth to a child (also used as a term of address to your mother)
+REL	mother	is a	parent
+REL	mother	similar_to	female parent
+DEF	plant	Noun	buildings for carrying on industrial labor
+REL	plant	is a	building complex
+REL	plant	similar_to	works
+REL	plant	similar_to	industrial plant
+DEF	united states	Noun	North American republic containing 50 states - 48 conterminous states in North America plus Alaska in northwest North America and the Hawaiian Islands in the Pacific Ocean
+REL	united states	similar_to	america
+REL	united states	similar_to	the states
+DEF	dark	Adjective	devoid of or deficient in light or brightness
+DEF	force	Noun	a powerful effect or influence
+REL	force	is a	influence
+DEF	method	Noun	a way of doing something, especially a systematic way
+DEF	sometimes	Adverb	on certain occasions or in certain cases but not always
+DEF	trial	Noun	the act of testing something
+REL	trial	is a	attempt
+REL	trial	similar_to	run
+DEF	effort	Noun	earnest and conscientious activity intended to do or accomplish something
+REL	effort	is a	activity
+REL	effort	similar_to	endeavor
+REL	effort	similar_to	endeavour
+DEF	listen	Verb	hear with intention
+REL	listen	is a	perceive
+DEF	out	Adverb	away from home
+DEF	throw	Verb	propel through the air
+REL	throw	is a	propel
+DEF	wall	Noun	an architectural partition with a height and length greater than its thickness
+REL	wall	is a	partition
+DEF	gun	Noun	a weapon that discharges a missile at high velocity (especially from a metal tube or barrel)
+REL	gun	is a	weapon
+DEF	section	Noun	a self-contained part of a larger composition (written or musical)
+REL	section	is a	writing
+REL	section	similar_to	subdivision
+DEF	shoot	Verb	hit with a missile from a weapon
+REL	shoot	is a	injure
+REL	shoot	similar_to	hit
+REL	shoot	similar_to	pip
+DEF	true	Adjective	consistent with fact or reality
+DEF	law	Noun	the collection of rules imposed by authority
+REL	law	is a	collection
+REL	law	similar_to	jurisprudence
+DEF	period	Noun	an amount of time
+REL	period	is a	fundamental quantity
+DEF	road	Noun	an open way (generally public) for travel or transportation
+REL	road	is a	way
+REL	road	similar_to	route
+DEF	sell	Verb	exchange or deliver for money or its equivalent
+REL	sell	is a	exchange
+DEF	usually	Adverb	under normal conditions
+REL	usually	similar_to	unremarkably
+REL	usually	similar_to	commonly
+DEF	break	Verb	terminate
+REL	break	is a	end
+DEF	fill	Verb	make full, also in a metaphorical sense
+REL	fill	is a	change
+REL	fill	similar_to	fill up
+REL	fill	similar_to	make full
+DEF	realize	Verb	be fully aware or cognizant of
+REL	realize	is a	know
+REL	realize	similar_to	recognise
+REL	realize	similar_to	realise
+DEF	together	Adverb	in contact with each other or in proximity
+DEF	best	Adjective	(superlative of `good') having the most positive qualities
+DEF	earth	Noun	the 3rd planet from the sun
+REL	earth	is a	terrestrial planet
+REL	earth	similar_to	world
+REL	earth	similar_to	globe
+DEF	office	Noun	place of business where professional or clerical duties are performed
+REL	office	similar_to	business office
+DEF	permit	Verb	consent to, give permission
+REL	permit	is a	accept
+REL	permit	similar_to	allow
+REL	permit	similar_to	let
+DEF	society	Noun	an extended social group having a distinctive cultural and economic organization
+REL	society	is a	social group
+DEF	picture	Noun	a visual representation (of an object or scene or person or abstraction) produced on a surface
+REL	picture	is a	representation
+REL	picture	similar_to	image
+REL	picture	similar_to	icon
+DEF	activity	Noun	any specific behavior
+REL	activity	is a	act
+DEF	agree	Verb	be in accord
+REL	agree	similar_to	hold
+REL	agree	similar_to	concur
+DEF	catch	Verb	discover or come upon accidentally, suddenly, or unexpectedly
+REL	catch	is a	surprise
+DEF	center	Noun	an area that is approximately central within some larger region
+REL	center	is a	area
+REL	center	similar_to	centre
+REL	center	similar_to	middle
+DEF	enjoy	Verb	derive or receive pleasure from
+REL	enjoy	similar_to	bask
+REL	enjoy	similar_to	relish
+DEF	general	Adjective	applying to all or most members of a category or group
+DEF	minute	Noun	a unit of time equal to 60 seconds or 1/60th of an hour
+REL	minute	is a	time unit
+REL	minute	similar_to	min
+DEF	money	Noun	the most common medium of exchange
+DEF	social	Adjective	relating to human society and its members
+REL	social	similar_to	societal
+DEF	temperature	Noun	the degree of hotness or coldness of a body or environment (corresponding to its molecular activity)
+REL	temperature	is a	fundamental quantity
+DEF	announce	Verb	make known
+REL	announce	is a	inform
+REL	announce	similar_to	denote
+DEF	available	Adjective	obtainable or accessible and ready for use or service
+DEF	forget	Verb	dismiss from the mind
+REL	forget	similar_to	bury
+DEF	process	Noun	a particular course of action intended to achieve a result
+REL	process	is a	activity
+DEF	street	Noun	a thoroughfare (usually including sidewalks) that is lined with buildings
+REL	street	is a	thoroughfare
+DEF	plan	Verb	have the will and intention to carry out some action
+REL	plan	is a	intend
+REL	plan	similar_to	be after
+DEF	strong	Adjective	having strength or power greater than average or expected
+DEF	attend	Verb	be present at (meetings, church services, university), etc.
+REL	attend	is a	be
+REL	attend	similar_to	go to
+DEF	deal	Verb	act on verbally or in some form of artistic expression
+REL	deal	is a	broach
+REL	deal	similar_to	treat
+REL	deal	similar_to	handle
+DEF	morning	Noun	the time period between dawn and noon
+REL	morning	is a	time period
+REL	morning	similar_to	morn
+REL	morning	similar_to	morning time
+DEF	observe	Verb	discover or determine the existence, presence, or fact of
+REL	observe	is a	spy
+REL	observe	similar_to	find
+REL	observe	similar_to	discover
+DEF	ride	Verb	sit and travel on the back of animal, usually while controlling its motions
+REL	ride	is a	travel
+REL	ride	similar_to	sit
+DEF	teach	Verb	impart skills or knowledge to
+REL	teach	is a	inform
+REL	teach	similar_to	learn
+REL	teach	similar_to	instruct
+DEF	therefore	Adverb	(used to introduce a logical conclusion) from that fact or reason or as a result
+REL	therefore	similar_to	hence
+REL	therefore	similar_to	thence
+DEF	condition	Noun	a state at a particular time
+REL	condition	is a	state
+REL	condition	similar_to	status
+DEF	cut	Verb	separate with or as if with an instrument
+REL	cut	is a	separate
+DEF	discover	Verb	discover or determine the existence, presence, or fact of
+REL	discover	is a	spy
+REL	discover	similar_to	observe
+REL	discover	similar_to	find
+DEF	major	Adjective	of greater importance or stature or rank
+DEF	product	Noun	commodities offered for sale
+REL	product	is a	commodity
+REL	product	similar_to	ware
+DEF	various	Adjective	of many different kinds purposefully arranged but lacking any uniformity
+DEF	answer	Verb	react verbally
+REL	answer	is a	state
+REL	answer	similar_to	reply
+REL	answer	similar_to	respond
+DEF	close	Verb	move so that an opening or passage is obstructed
+REL	close	similar_to	shut
+DEF	cost	Noun	the total spent for goods or services including money and time and labor
+REL	cost	is a	outgo
+DEF	design	Verb	make or work out a plan for
+REL	design	similar_to	project
+REL	design	similar_to	contrive
+DEF	fellow	Noun	a boy or man
+REL	fellow	is a	male
+REL	fellow	similar_to	feller
+REL	fellow	similar_to	fella
+DEF	sing	Verb	deliver by singing
+DEF	stare	Verb	look at with fixed eyes
+REL	stare	is a	look
+DEF	care	Verb	feel concern or interest
+REL	care	is a	feel for
+DEF	game	Noun	a contest with rules to determine a winner
+REL	game	is a	activity
+DEF	leg	Noun	a human limb
+REL	leg	is a	limb
+DEF	discuss	Verb	to consider or examine in speech or writing
+REL	discuss	is a	cover
+REL	discuss	similar_to	talk about
+DEF	evidence	Noun	your basis for belief or disbelief
+REL	evidence	is a	information
+REL	evidence	similar_to	grounds
+DEF	full	Adjective	containing as much or as many as is possible or normal
+DEF	heart	Noun	the locus of feelings and intuitions
+REL	heart	is a	intuition
+REL	heart	similar_to	bosom
+DEF	mass	Noun	the property of a body that causes it to have weight in a gravitational field
+REL	mass	is a	fundamental quantity
+DEF	prepare	Verb	make ready or suitable or equip in advance for a particular purpose or for some use, event, etc
+REL	prepare	is a	change
+REL	prepare	similar_to	set up
+REL	prepare	similar_to	ready
+DEF	situation	Noun	the general state of things
+REL	situation	is a	state
+DEF	support	Verb	give moral or psychological support, aid, or courage to
+REL	support	similar_to	back up
+DEF	bear	Verb	have; "bear a resemblance"; "bear a signature"
+REL	bear	is a	have
+DEF	community	Noun	a group of people living in a particular local area
+REL	community	is a	gathering
+DEF	enemy	Noun	an opposing military force
+REL	enemy	is a	military unit
+DEF	finally	Adverb	after an unspecified period of time or an especially long delay
+REL	finally	similar_to	eventually
+DEF	treat	Verb	interact in a certain way
+REL	treat	is a	interact
+REL	treat	similar_to	handle
+REL	treat	similar_to	do by
+DEF	ago	Adverb	in the past
+DEF	distance	Noun	the property created by the space between two objects or points
+REL	distance	is a	spacing
+DEF	love	Verb	have a great affection or liking for
+DEF	mention	Verb	make reference to
+REL	mention	is a	think of
+REL	mention	similar_to	advert
+REL	mention	similar_to	bring up
+DEF	necessary	Adjective	absolutely essential
+DEF	operate	Verb	direct or control
+REL	operate	is a	direct
+REL	operate	similar_to	run
+DEF	right	Noun	an abstract idea of that which is due to a person or governmental body by law or tradition or nature
+REL	right	is a	abstraction
+DEF	suppose	Verb	express a supposition
+REL	suppose	is a	speculate
+REL	suppose	similar_to	say
+DEF	table	Noun	a set of data arranged in rows and columns
+REL	table	is a	array
+REL	table	similar_to	tabular array
+DEF	today	Noun	the present time or age
+REL	today	is a	present
+DEF	window	Noun	a framework of wood or metal that contains a glass windowpane and is built into a wall or roof to admit light or air
+REL	window	is a	framework
+DEF	able	Adjective	(usually followed by `to') having the necessary means or skill or know-how or authority to do something
+DEF	at all	Adverb	in the slightest degree or in any respect
+DEF	battle	Noun	a hostile meeting of opposing military forces in the course of a war
+REL	battle	is a	military action
+REL	battle	similar_to	conflict
+REL	battle	similar_to	fight
+DEF	dead	Adjective	no longer having or seeming to have or expecting to have life
+DEF	real	Adjective	being or occurring in fact or actuality
+REL	real	similar_to	existent
+DEF	reflect	Verb	manifest or bring back
+REL	reflect	is a	indicate
+DEF	sound	Noun	the particular auditory effect produced by a given cause
+REL	sound	is a	sound property
+DEF	space	Noun	the unlimited expanse in which everything is located
+REL	space	is a	attribute
+REL	space	similar_to	infinite
+DEF	student	Noun	a learner who is enrolled in an educational institution
+REL	student	is a	enrollee
+REL	student	similar_to	pupil
+REL	student	similar_to	educatee
+DEF	another	Adjective	any of various alternatives
+REL	another	similar_to	some other
+DEF	clear	Adjective	readily apparent to the mind
+DEF	father	Noun	a male parent (also used as a term of address to your father)
+REL	father	is a	parent
+REL	father	similar_to	male parent
+REL	father	similar_to	begetter
+DEF	fear	Noun	an emotion experienced in anticipation of some specific pain or danger (usually accompanied by a desire to flee or fight)
+REL	fear	is a	emotion
+REL	fear	similar_to	fearfulness
+REL	fear	similar_to	fright
+DEF	few	Adjective	a quantifier that can be used with count nouns and is often preceded by `a'
+DEF	hard	Adjective	not easy
+DEF	human	Adjective	characteristic of humanity
+DEF	less	Adverb	used to form the comparative of some adjectives and adverbs
+DEF	national	Adjective	of or relating to or belonging to a nation or country
+DEF	shake	Verb	move or cause to move back and forth
+REL	shake	is a	move
+REL	shake	similar_to	agitate
+DEF	stress	Noun	the relative prominence of a syllable or musical note (especially with regard to stress or pitch)
+REL	stress	is a	prosody
+REL	stress	similar_to	emphasis
+REL	stress	similar_to	accent
+DEF	sure	Adjective	having or feeling no doubt or uncertainty
+DEF	view	Noun	a way of regarding situations or topics etc.
+REL	view	is a	orientation
+REL	view	similar_to	perspective
+DEF	about	Adverb	(of quantities) imprecise but fairly close to correct
+REL	about	similar_to	close to
+REL	about	similar_to	just about
+DEF	conduct	Verb	direct the course of
+REL	conduct	is a	manage
+REL	conduct	similar_to	carry on
+REL	conduct	similar_to	deal
+DEF	meaning	Noun	the message that is intended or expressed or signified
+REL	meaning	is a	message
+REL	meaning	similar_to	significance
+REL	meaning	similar_to	signification
+DEF	measure	Verb	determine the measurements of something or somebody, take measurements of
+REL	measure	is a	decide
+REL	measure	similar_to	mensurate
+REL	measure	similar_to	measure out
+DEF	save	Verb	save from ruin, destruction, or harm
+REL	save	is a	rescue
+REL	save	similar_to	salve
+REL	save	similar_to	relieve
+DEF	smile	Verb	change one's facial expression by spreading the lips, often to signal pleasure
+REL	smile	is a	grimace
+DEF	strike	Verb	deliver a sharp blow, as with the hand, fist, or weapon
+REL	strike	is a	touch
+DEF	town	Noun	an urban area with a fixed boundary that is smaller than a city
+REL	town	is a	municipality
+DEF	up	Adverb	spatially or metaphorically from a lower to a higher position
+REL	up	similar_to	upwards
+REL	up	similar_to	upward
+DEF	attitude	Noun	a complex mental state involving beliefs and feelings and values and dispositions to act in certain ways
+REL	attitude	is a	cognition
+REL	attitude	similar_to	mental attitude
+DEF	compare	Verb	examine and note the similarities or differences of
+REL	compare	is a	analyze
+DEF	concern	Verb	be relevant to
+REL	concern	similar_to	pertain
+REL	concern	similar_to	relate
+DEF	eat	Verb	take in solid food
+DEF	experiment	Noun	the act of conducting a controlled test or investigation
+REL	experiment	is a	scientific research
+REL	experiment	similar_to	experimentation
+DEF	feed	Verb	provide as food
+REL	feed	is a	provide
+DEF	fire	Noun	the event of something burning (often destructive)
+REL	fire	is a	happening
+DEF	improve	Verb	to make better
+REL	improve	is a	change
+REL	improve	similar_to	amend
+REL	improve	similar_to	ameliorate
+DEF	member	Noun	one of the persons who compose a social group (especially individuals who have joined and participate in a group organization)
+REL	member	is a	associate
+REL	member	similar_to	fellow member
+DEF	normal	Adjective	conforming with or constituting a norm or standard or level or type or social norm
+DEF	range	Noun	an area in which something acts or operates or has power or control: "the range of a supersonic jet"
+REL	range	is a	extent
+REL	range	similar_to	reach
+REL	range	similar_to	orbit
+DEF	religious	Adjective	concerned with sacred matters or religion or the church
+REL	religious	similar_to	spiritual
+DEF	slowly	Adverb	without speed (`slow' is sometimes used informally for `slowly')
+REL	slowly	similar_to	slow
+REL	slowly	similar_to	easy
+DEF	visit	Verb	go to see a place, as for entertainment
+REL	visit	is a	tour
+REL	visit	similar_to	see
+DEF	admit	Verb	declare to be true or admit the existence or reality or truth of
+REL	admit	is a	declare
+REL	admit	similar_to	acknowledge
+DEF	attention	Noun	the process whereby a person concentrates on some features of the environment to the (relative) exclusion of others
+REL	attention	similar_to	attending
+DEF	direction	Noun	a line leading to a place or point
+REL	direction	is a	path
+REL	direction	similar_to	way
+DEF	imagine	Verb	form a mental image of something that is not present or that is not the case
+REL	imagine	similar_to	conceive of
+REL	imagine	similar_to	ideate
+DEF	six	Adjective	denoting a quantity consisting of six items or units
+REL	six	similar_to	vi
+REL	six	similar_to	half dozen
+DEF	and then	Adverb	subsequently or soon afterward (often used as sentence connectors)
+REL	and then	similar_to	so
+REL	and then	similar_to	and so
+DEF	data	Noun	a collection of facts from which conclusions may be drawn
+REL	data	is a	collection
+REL	data	similar_to	information
+DEF	demand	Verb	request urgently and forcefully
+REL	demand	is a	request
+DEF	matter	Noun	a vaguely specified concern
+REL	matter	is a	concern
+REL	matter	similar_to	affair
+REL	matter	similar_to	thing
+DEF	nature	Noun	the essential qualities or characteristics by which something is recognized
+REL	nature	is a	quality
+DEF	push	Verb	move with force, "He pushed the table into a corner"
+REL	push	is a	move
+REL	push	similar_to	force
+DEF	quality	Noun	an essential and distinguishing attribute of something or someone
+REL	quality	is a	attribute
+DEF	white	Adjective	being of the achromatic color of maximum lightness
+DEF	base	Verb	use as a basis for
+REL	base	similar_to	ground
+REL	base	similar_to	found
+DEF	deny	Verb	declare untrue
+REL	deny	is a	contradict
+DEF	doctor	Noun	a licensed medical practitioner
+REL	doctor	is a	medical practitioner
+REL	doctor	similar_to	doc
+REL	doctor	similar_to	physician
+DEF	rifle	Noun	a shoulder firearm with a long barrel and a rifled bore
+REL	rifle	is a	firearm
+DEF	simple	Adjective	having few parts
+DEF	third	Adjective	coming next after the second and just before the fourth in position
+REL	third	similar_to	tertiary
+DEF	art	Noun	the products of human creativity
+REL	art	is a	creation
+REL	art	similar_to	fine art
+DEF	direct	Verb	command with authority
+REL	direct	is a	order
+DEF	function	Noun	(mathematics) a mathematical relation such that each element of a given set (the domain of the function) is associated with an element of another set (the range of the function)
+REL	function	is a	mathematical relation
+REL	function	similar_to	mathematical function
+REL	function	similar_to	map
+DEF	hang	Verb	be suspended or hanging
+DEF	land	Noun	the land on which real estate is located
+REL	land	is a	real property
+DEF	short	Adjective	primarily temporal sense
+DEF	single	Adjective	being or characteristic of a single thing or person
+DEF	approach	Verb	move towards
+REL	approach	is a	come
+REL	approach	similar_to	near
+REL	approach	similar_to	come on
+DEF	blue	Adjective	of the color intermediate between green and violet
+REL	blue	similar_to	bluish
+REL	blue	similar_to	blueish
+DEF	car	Noun	a motor vehicle with four wheels
+REL	car	is a	motor vehicle
+REL	car	similar_to	auto
+REL	car	similar_to	automobile
+DEF	declare	Verb	state emphatically and authoritatively
+REL	declare	is a	state
+DEF	literature	Noun	creative writing of recognized artistic value
+REL	literature	is a	writing
+DEF	manner	Noun	how something is done or how it happens
+REL	manner	is a	property
+REL	manner	similar_to	mode
+REL	manner	similar_to	style
+DEF	merely	Adverb	and nothing more
+REL	merely	similar_to	simply
+REL	merely	similar_to	just
+DEF	patient	Noun	a person who requires medical care
+REL	patient	is a	case
+DEF	size	Noun	the physical magnitude of something (how big it is)
+REL	size	is a	magnitude
+DEF	tall	Adjective	great in vertical dimension
+DEF	trouble	Noun	a source of difficulty
+REL	trouble	is a	difficulty
+REL	trouble	similar_to	problem
+DEF	contribute	Verb	bestow a quality on
+REL	contribute	is a	change
+REL	contribute	similar_to	impart
+REL	contribute	similar_to	bestow
+DEF	destroy	Verb	do away with, cause the destruction or undoing of
+REL	destroy	is a	unmake
+REL	destroy	similar_to	destruct
+DEF	letter	Noun	a written message addressed to a person or organization
+REL	letter	is a	text
+REL	letter	similar_to	missive
+DEF	paper	Noun	a material made of cellulose pulp derived mainly from wood or rags or certain grasses
+REL	paper	is a	material
+DEF	public	Adjective	not private
+DEF	region	Noun	the extended spatial location of something
+REL	region	is a	location
+REL	region	similar_to	part
+DEF	religion	Noun	a strong belief in a supernatural power or powers that control human destiny
+REL	religion	is a	belief
+REL	religion	similar_to	faith
+REL	religion	similar_to	religious belief
+DEF	scene	Noun	the place where some action occurs
+REL	scene	is a	area
+DEF	success	Noun	an event that accomplishes its intended purpose
+REL	success	is a	happening
+DEF	theory	Noun	a well-substantiated explanation of some aspect of the natural world
+REL	theory	is a	explanation
+DEF	act	Noun	a legal document codifying the result of deliberations of a committee or society or legislative body
+REL	act	is a	legal document
+REL	act	similar_to	enactment
+DEF	blood	Noun	the fluid (red in vertebrates) that is pumped through the body by the heart and contains plasma, blood cells, and platelets
+DEF	common	Adjective	belonging to or participated in by a community as a whole
+DEF	complete	Adjective	having every necessary or normal part or component or step
+DEF	economic	Adjective	of or relating to an economy, the system of production and management of material wealth
+REL	economic	similar_to	economical
+DEF	industry	Noun	the people or companies engaged in a particular kind of commercial enterprise
+REL	industry	is a	commercial enterprise
+DEF	modern	Adjective	belonging to the modern era
+DEF	pick up	Verb	take and lift upward
+REL	pick up	is a	raise
+REL	pick up	similar_to	lift up
+REL	pick up	similar_to	gather up
+DEF	swing	Verb	move in a curve or arc, usually with the intent of hitting
+REL	swing	is a	move
+DEF	ten	Adjective	being one more than nine
+DEF	training	Noun	activity leading to skilled behavior
+REL	training	is a	activity
+REL	training	similar_to	preparation
+REL	training	similar_to	grooming
+DEF	performance	Noun	a dramatic or musical entertainment
+REL	performance	is a	show
+REL	performance	similar_to	public presentation
+DEF	price	Noun	the property of having material worth (often indicated by the amount of money something would bring if sold)
+REL	price	is a	value
+REL	price	similar_to	cost
+DEF	source	Noun	the place where something begins, where it springs into being
+REL	source	is a	point
+REL	source	similar_to	origin
+REL	source	similar_to	root
+DEF	statement	Noun	a message that is stated or declared
+REL	statement	is a	message
+DEF	wage	Noun	something that remunerates
+REL	wage	is a	regular payment
+REL	wage	similar_to	pay
+REL	wage	similar_to	earnings
+DEF	audience	Noun	a gathering of spectators or listeners at a (usually public) performance
+REL	audience	is a	gathering
+DEF	basic	Adjective	pertaining to or constituting a base or basis
+DEF	degree	Noun	a position on a scale of intensity or amount or quality
+REL	degree	is a	property
+REL	degree	similar_to	grade
+REL	degree	similar_to	level
+DEF	easy	Adjective	posing no difficulty
+DEF	expression	Noun	the feelings expressed on a person's face
+REL	expression	is a	countenance
+REL	expression	similar_to	look
+REL	expression	similar_to	aspect
+DEF	extend	Verb	extend in scope or range or area
+REL	extend	is a	increase
+REL	extend	similar_to	broaden
+DEF	finish	Verb	come or bring to a finish or an end
+REL	finish	is a	end
+DEF	movement	Noun	a change of position that does not entail a change of location
+REL	movement	is a	change
+REL	movement	similar_to	move
+REL	movement	similar_to	motility
+DEF	pattern	Noun	a perceptual structure
+REL	pattern	is a	structure
+REL	pattern	similar_to	shape
+DEF	record	Noun	anything (such as a document or a phonograph record or a photograph) providing permanent evidence of or information about past events
+REL	record	is a	evidence
+DEF	red	Adjective	of a color at the end of the color spectrum (next to orange)
+REL	red	similar_to	reddish
+REL	red	similar_to	ruddy
+DEF	smoke	Noun	a cloud of fine particles suspended in a gas
+REL	smoke	is a	aerosol
+REL	smoke	similar_to	fume
+DEF	stage	Noun	any distinct time period in a sequence of events
+REL	stage	is a	time period
+DEF	before	Adverb	earlier in time
+DEF	black	Adjective	being of the achromatic color of maximum darkness
+DEF	election	Noun	a vote to select the winner of a position or political office
+REL	election	is a	vote
+DEF	event	Noun	something that happens at a given place and time
+REL	event	is a	psychological feature
+DEF	every	Adjective	(used of count nouns) each and all of the members of a group considered singly and without exception
+DEF	husband	Noun	a married man
+REL	husband	is a	spouse
+REL	husband	similar_to	hubby
+REL	husband	similar_to	married man
+DEF	sort	Noun	a category of things distinguished by some common characteristic or quality
+REL	sort	is a	category
+REL	sort	similar_to	form
+REL	sort	similar_to	variety
+DEF	special	Adjective	unique or specific to a person or thing or category
+DEF	animal	Noun	a living organism characterized by voluntary movement
+REL	animal	is a	organism
+REL	animal	similar_to	animate being
+REL	animal	similar_to	beast
+DEF	opportunity	Noun	a possibility due to a favorable combination of circumstances
+REL	opportunity	is a	possibility
+REL	opportunity	similar_to	chance
+DEF	pull	Verb	cause to move by pulling
+REL	pull	is a	move
+REL	pull	similar_to	draw
+REL	pull	similar_to	force
+DEF	refuse	Verb	show unwillingness towards
+REL	refuse	is a	react
+REL	refuse	similar_to	decline
+DEF	similar	Adjective	marked by correspondence or resemblance
+DEF	suffer	Verb	undergo or be subjected to
+REL	suffer	is a	experience
+REL	suffer	similar_to	endure
+DEF	tend	Verb	have a tendency or disposition to do or be something
+REL	tend	is a	be
+REL	tend	similar_to	be given
+REL	tend	similar_to	lean
+DEF	anode	Noun	a positively charged electrode by which electrons leave an electrical device
+REL	anode	is a	electrode
+DEF	basis	Noun	a relation that provides the foundation for something
+REL	basis	is a	foundation
+REL	basis	similar_to	ground
+DEF	corner	Noun	a place off to the side of an area
+REL	corner	is a	area
+DEF	encourage	Verb	contribute to the progress or growth of
+REL	encourage	is a	support
+REL	encourage	similar_to	advance
+REL	encourage	similar_to	boost
+DEF	especially	Adverb	to a distinctly greater extent or degree than is common
+REL	especially	similar_to	peculiarly
+REL	especially	similar_to	specially
+DEF	file	Verb	record in a public office or in a court of law
+REL	file	is a	register
+REL	file	similar_to	register
+DEF	indeed	Adverb	in truth (often tends to intensify)
+REL	indeed	similar_to	so
+DEF	particular	Adjective	unique or specific to a person or thing or category
+DEF	tone	Noun	the quality of a person's voice
+DEF	attempt	Verb	make an effort or attempt
+REL	attempt	is a	act
+REL	attempt	similar_to	seek
+REL	attempt	similar_to	essay
+DEF	avoid	Verb	stay clear from
+DEF	example	Noun	an item of information that is typical of a class or group
+REL	example	is a	information
+REL	example	similar_to	illustration
+REL	example	similar_to	instance
+DEF	individual	Noun	a human being
+REL	individual	is a	organism
+REL	individual	similar_to	someone
+REL	individual	similar_to	somebody
+DEF	item	Noun	a distinct part that can be specified separately in a group of things that could be enumerated on a list
+REL	item	is a	part
+REL	item	similar_to	point
+DEF	list	Noun	a database containing an ordered array of items (names or topics)
+REL	list	is a	database
+REL	list	similar_to	listing
+DEF	mouth	Noun	the opening through which food is taken in and vocalizations emerge
+REL	mouth	is a	rima
+REL	mouth	similar_to	oral cavity
+REL	mouth	similar_to	oral fissure
+DEF	music	Noun	an artistic form of auditory communication incorporating instrumental or vocal tones in a structured and continuous manner
+REL	music	is a	auditory communication
+DEF	perform	Verb	carry out or perform an action
+REL	perform	similar_to	execute
+REL	perform	similar_to	do
+DEF	ready	Adjective	completely prepared or in condition for immediate action or use or progress
+DEF	shoulder	Noun	the part of the body between the neck and the upper arm
+REL	shoulder	is a	body part
+DEF	simply	Adverb	and nothing more
+REL	simply	similar_to	just
+REL	simply	similar_to	only
+DEF	words	Noun	the words that are spoken
+REL	words	is a	speech
+DEF	difficult	Adjective	not easy
+REL	difficult	similar_to	hard
+DEF	each	Adjective	(used of count nouns) every one considered individually
+DEF	film	Noun	a form of entertainment that enacts a story by sound and a sequence of images giving the illusion of continuous movement
+REL	film	is a	show
+REL	film	similar_to	picture
+REL	film	similar_to	moving picture
+DEF	forward	Adverb	at or to or toward the front
+REL	forward	similar_to	forwards
+REL	forward	similar_to	frontward
+DEF	growth	Noun	(biology) the process of an individual organism growing organically
+REL	growth	is a	organic process
+REL	growth	similar_to	growing
+REL	growth	similar_to	maturation
+DEF	guess	Verb	expect, believe, or suppose
+REL	guess	is a	expect
+REL	guess	similar_to	opine
+REL	guess	similar_to	suppose
+DEF	handle	Verb	be in charge of, act on, or dispose of
+REL	handle	is a	control
+REL	handle	similar_to	deal
+REL	handle	similar_to	care
+DEF	insist	Verb	be emphatic or resolute and refuse to budge
